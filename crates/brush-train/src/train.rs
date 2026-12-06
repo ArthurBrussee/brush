@@ -2,6 +2,7 @@ use std::f32::consts::FRAC_1_SQRT_2;
 
 use crate::{
     adam_scaled::{AdamScaled, AdamState},
+    appearance::{Appearance, correct_image},
     config::TrainConfig,
     msg::{RefineStats, TrainStepStats},
     multinomial::multinomial_sample,
@@ -212,6 +213,31 @@ impl SplatTrainer {
     }
 
     pub async fn step(&mut self, batch: SceneBatch, splats: Splats) -> (Splats, TrainStepStats) {
+        self.step_inner(batch, splats, None).await
+    }
+
+    /// Like [`Self::step`], with the render passed through the appearance
+    /// correction of training view `view_index` before the loss. `iter` is
+    /// the global iteration (LOD phases included), which drives the
+    /// appearance learning-rate schedule.
+    pub async fn step_with_appearance(
+        &mut self,
+        batch: SceneBatch,
+        splats: Splats,
+        appearance: &mut Appearance,
+        view_index: usize,
+        iter: u32,
+    ) -> (Splats, TrainStepStats) {
+        self.step_inner(batch, splats, Some((appearance, view_index, iter)))
+            .await
+    }
+
+    async fn step_inner(
+        &mut self,
+        batch: SceneBatch,
+        splats: Splats,
+        mut appearance: Option<(&mut Appearance, usize, u32)>,
+    ) -> (Splats, TrainStepStats) {
         let mut splats = splats;
 
         // Track max SH degree from the first splats we see.
@@ -268,11 +294,28 @@ impl SplatTrainer {
             // The splats already carry their 3D-filter floor (set at refine);
             // the render path folds it in. Optimizer/refine work on raw params.
             let render_input = splats.clone();
-            let diff_out = render_splats(render_input, &camera, img_size, background)
-                .instrument(trace_span!("Forward"))
-                .await;
+            let forward = render_splats(render_input, &camera, img_size, background)
+                .instrument(trace_span!("Forward"));
+            let diff_out = match &mut appearance {
+                // The appearance optimizer runs on the host. Read the earlier
+                // gradients back while the GPU is busy with the forward pass.
+                Some((state, view, _)) => tokio::join!(state.before_view(*view), forward).1,
+                None => forward.await,
+            };
 
-            let pred_image = diff_out.img;
+            let active = appearance
+                .as_mut()
+                .map(|(state, view, iter)| state.active(*view, *iter, &device));
+            let pred_image = match &active {
+                // With real alpha only the foreground is corrected, not the
+                // random background the rasterizer composited in.
+                Some(a) => correct_image(
+                    diff_out.img,
+                    a.params.clone(),
+                    (has_alpha && !masked_alpha).then_some(background),
+                ),
+                None => diff_out.img,
+            };
             let refine_weight_holder = diff_out.refine_weight_holder;
             let visible = diff_out.visible;
             let max_radius = diff_out.max_radius;
@@ -329,6 +372,9 @@ impl SplatTrainer {
             // scalar later without keeping the backward pass alive.
             let loss_inner = loss.clone().inner();
             let mut grads = splats.bwd_validate(loss).await;
+            if let (Some((state, ..)), Some(active)) = (&mut appearance, active) {
+                state.submit(active, &mut grads);
+            }
 
             let refine_weight = refine_weight_holder
                 .grad_remove(&mut grads)

@@ -218,7 +218,11 @@ async fn load_dataset_inner(
                 load_args.invert_masks,
             );
 
-            views.push(SceneView { camera, image });
+            views.push(SceneView {
+                camera,
+                image,
+                camera_id: Some(img_info.camera_id),
+            });
         }
 
         let (train_views, eval_views) = split_eval_every(views, load_args.eval_split_every);
