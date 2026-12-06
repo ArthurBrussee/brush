@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+pub mod appearance;
 pub mod config;
 pub mod eval;
 pub mod lod;

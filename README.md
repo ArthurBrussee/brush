@@ -29,6 +29,17 @@ It also supports masking images:
 - A folder of images called 'masks'. This ignores parts of the image that are masked out.
   Black pixels in the mask are ignored, white pixels are kept. Pass `--invert-masks` if your masks are the other way around.
 
+### Appearance compensation
+
+When exposure or white balance changes from photo to photo, the splats can only explain it with haze and floaters. Brush can instead fit a color correction per training image while it trains. Pick one of two models under **Training** in the settings, or pass its flag. They cannot be combined; if both flags are given, the last one wins.
+
+- `--bilateral-grid` fits a small grid of affine color transforms per training image, looked up by pixel position and brightness, after [BilaRF](https://bilarfpro.github.io/).
+- `--ppisp` fits exposure and color per training image, and vignetting and a tone curve per camera, after [PPISP](https://research.nvidia.com/labs/sil/projects/ppisp/). Images share a camera when they have the same COLMAP camera ID, or otherwise identical intrinsics and distortion.
+
+The correction only exists during training. The viewer, evaluation and exported `.ply` files show the splats without it, so evaluation compares one consistent render with photos that vary. LOD pruning also scores the splats without it. The fitted parameters are not saved: training from an exported `.ply` fits them again from identity. Both modes add a small GPU pass to each step and read gradients back every few steps, which matters most on very small scenes.
+
+Both models are tuned differently from their reference implementations, mainly so that a consistently exposed capture keeps its colors. The module documentation of `crates/brush-train/src/appearance` lists the differences. PPISP's vignetting is in effect one quadratic falloff per color channel, and it is only fitted where the photos let a lens falloff be told apart from the scene: if every photo frames the scene the same way, the falloff stays in the splats.
+
 ## Viewer
 Brush also works well as a splat viewer, including on the web. It can load .ply & .compressed.ply files. You can stream in data from a URL (for a web app, simply append `?url=`).
 

@@ -12,6 +12,23 @@ pub struct TrainConfig {
     #[arg(long, help_heading = "Training options")]
     pub render_mode: Option<SplatRenderMode>,
 
+    /// Absorb exposure and white-balance changes between photos with a bilateral grid.
+    ///
+    /// One grid per training image. Training only: evaluation, the viewer and
+    /// exports show the uncorrected splats. Exclusive with --ppisp (the last
+    /// one given wins).
+    #[arg(long, help_heading = "Training options", overrides_with = "ppisp")]
+    pub bilateral_grid: bool,
+
+    /// Absorb exposure and white-balance changes between photos with PPISP.
+    ///
+    /// Exposure and color per training image, vignetting and a tone curve per
+    /// camera. Training only: evaluation, the viewer and exports show the
+    /// uncorrected splats. Exclusive with --bilateral-grid (the last one given
+    /// wins).
+    #[arg(long, help_heading = "Training options")]
+    pub ppisp: bool,
+
     /// Start learning rate for the mean parameters.
     #[arg(long, help_heading = "Training options", default_value = "2e-5")]
     pub lr_mean: f64,

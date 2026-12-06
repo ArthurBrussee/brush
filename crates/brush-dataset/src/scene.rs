@@ -17,6 +17,8 @@ pub enum ViewType {
 pub struct SceneView {
     pub image: LoadImage,
     pub camera: Camera,
+    /// Calibration ID when the source format identifies the camera.
+    pub camera_id: Option<i32>,
 }
 
 // Encapsulates a multi-view scene including cameras and the splats.
@@ -63,7 +65,7 @@ impl Scene {
             .into_iter()
             .map(|v| SceneView {
                 image: v.image.with_scale(scale),
-                camera: v.camera,
+                ..v
             })
             .collect();
         Self::new(views)

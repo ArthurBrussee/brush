@@ -9,7 +9,9 @@ use brush_dataset::{load_dataset, scene::Scene, scene_loader::SceneLoader};
 use brush_render::gaussian_splats::{SplatRenderMode, Splats};
 use brush_rerun::visualize_tools::VisualizeTools;
 use brush_train::{
-    RandomSplatsConfig, create_random_splats,
+    RandomSplatsConfig,
+    appearance::Appearance,
+    create_random_splats,
     eval::eval_stats,
     lod::{compute_pup_scores, decimate_to_count},
     msg::RefineStats,
@@ -162,6 +164,11 @@ pub(crate) async fn train_stream(
     device.memory_cleanup();
 
     let mut eval_scene = dataset.eval;
+    let mut appearance = Appearance::new(
+        &train_stream_config.train_config,
+        &dataset.train,
+        train_stream_config.process_config.start_iter,
+    );
 
     let mut train_duration = Duration::from_secs(0);
     let mut dataloader = SceneLoader::new(
@@ -301,7 +308,7 @@ pub(crate) async fn train_stream(
 
         let step_time = Instant::now();
 
-        let batch = dataloader
+        let (view_index, batch) = dataloader
             .next_batch()
             .instrument(trace_span!("Wait for next data batch"))
             .await;
@@ -311,7 +318,14 @@ pub(crate) async fn train_stream(
         // `step` immediately replaces `splats` with the returned value, so we
         // can move it here instead of cloning every iteration.
         let diff_splats = splats.train();
-        let (new_diff_splats, stats) = trainer.step(batch, diff_splats).await;
+        let (new_diff_splats, stats) = match &mut appearance {
+            Some(appearance) => {
+                trainer
+                    .step_with_appearance(batch, diff_splats, appearance, view_index, iter)
+                    .await
+            }
+            None => trainer.step(batch, diff_splats).await,
+        };
         splats = new_diff_splats.valid();
 
         // Phase-local iteration for refine gating
