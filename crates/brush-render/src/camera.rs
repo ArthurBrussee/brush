@@ -90,7 +90,9 @@ impl Camera {
     }
 }
 
-// Converts field of view to focal length
+// Converts field of view to focal length. The exact inverse of `focal_to_fov`
+// for every positive focal, including fisheye fovs that reach past the fold
+// of the distortion polynomial (see `kb4_edge_d`).
 pub fn fov_to_focal(fov: f64, pixels: u32, model: &CameraModel) -> f64 {
     let half_fov = fov / 2.0;
     let r_pix = (pixels as f64) / 2.0;
@@ -98,30 +100,33 @@ pub fn fov_to_focal(fov: f64, pixels: u32, model: &CameraModel) -> f64 {
     // We want focal f such that r_pix = f · projection(half_fov).
     let projected = match model {
         Pinhole => half_fov.tan(),
-        KannalaBrandt4(p) => kb4_d(half_fov, p),
+        KannalaBrandt4(p) => kb4_edge_d(half_fov, p),
         RadialTangential8(p) => {
             let r = half_fov.tan();
             r * rt8_radial(r, p)
         }
-        ThinPrismFisheye(p) => kb4_d(half_fov, &p.kb4),
+        ThinPrismFisheye(p) => kb4_edge_d(half_fov, &p.kb4),
     };
 
     r_pix / projected
 }
 
-// Converts focal length to field of view
+// Converts focal length to field of view. When a fisheye's image edge lies
+// past the fold of its distortion polynomial no angle maps to it; the result
+// is then larger than twice the fold angle and only encodes the focal (see
+// `kb4_edge_theta`).
 pub fn focal_to_fov(focal: f64, pixels: u32, model: &CameraModel) -> f64 {
     let r_pix = (pixels as f64) / 2.0;
     let r_norm = r_pix / focal; // distorted normalized radius (= d(θ) for KB4)
 
     let half_fov = match model {
         Pinhole => r_norm.atan(),
-        KannalaBrandt4(p) => kb4_invert_d(r_norm, p),
+        KannalaBrandt4(p) => kb4_edge_theta(r_norm, p),
         RadialTangential8(p) => {
             let r_undist = rt8_undistort_radius(r_norm, p);
             r_undist.atan()
         }
-        ThinPrismFisheye(p) => kb4_invert_d(r_norm, &p.kb4),
+        ThinPrismFisheye(p) => kb4_edge_theta(r_norm, &p.kb4),
     };
 
     2.0 * half_fov
@@ -228,6 +233,42 @@ fn kb4_invert_d(target: f64, p: &KannalaBrandt4Params) -> f64 {
         }
     }
     0.5 * (lo + hi)
+}
+
+// The fov stored on a `Camera` is how the focal length travels from the
+// dataset to the rasteriser (`Camera::focal` gets it back through
+// `fov_to_focal`), so focal -> fov -> focal has to be exact for every camera
+// a dataset can hold. It isn't if the fov saturates at the fold: a calibrated
+// fisheye whose polynomial peaks slightly inside the image edge then comes
+// back with the focal `r_pix / d(fold)`, several percent too long, and every
+// one of its views is trained and rendered at the wrong scale.
+//
+// So when converting the image edge, continue d past the fold with unit slope
+// (an equidistant lens). Up to the fold the two helpers below are exactly
+// `kb4_d` and `kb4_invert_d`. Past it the "fov" is no longer an angle the
+// lens can see, only a faithful encoding of the focal. Rendering does not
+// change: projection uses the real polynomial, and the angular cull stays
+// capped at `max_render_theta`.
+
+// Distorted normalized radius of the image edge for a half fov of `theta`.
+fn kb4_edge_d(theta: f64, p: &KannalaBrandt4Params) -> f64 {
+    let fold = kb4_fold_theta(p);
+    if theta > fold {
+        kb4_d(fold, p) + (theta - fold)
+    } else {
+        kb4_d(theta, p)
+    }
+}
+
+// Inverse of `kb4_edge_d`: the half fov whose image edge sits at `r_norm`.
+fn kb4_edge_theta(r_norm: f64, p: &KannalaBrandt4Params) -> f64 {
+    let fold = kb4_fold_theta(p);
+    let d_fold = kb4_d(fold, p);
+    if r_norm > d_fold {
+        fold + (r_norm - d_fold)
+    } else {
+        kb4_invert_d(r_norm, p)
+    }
 }
 
 // Radial distortion factor for RadTan8: (1 + k1·r² + k2·r⁴ + k3·r⁶) / (1 + k4·r² + k5·r⁴ + k6·r⁶)
@@ -454,10 +495,20 @@ mod tests {
             );
         }
 
-        // A focal so short the image edge lies past the polynomial's peak
-        // can't round trip: the fov saturates at the fold instead.
-        let fov = focal_to_fov(200.0, 640, &model);
-        assert_eq!(fov, 2.0 * kb4_fold_theta(&ULTRAWIDE));
+        // Focals so short that the image edge lies past the polynomial's peak
+        // round trip too: the fov runs on past the fold instead of saturating
+        // there, which would silently lengthen the focal.
+        for focal in [200.0, 100.0] {
+            let fov = focal_to_fov(focal, 640, &model);
+            let back = fov_to_focal(fov, 640, &model);
+            assert!(
+                (back - focal).abs() < 1e-9 * focal,
+                "focal {focal} -> fov {}° -> focal {back}",
+                deg(fov)
+            );
+        }
+        let fov = focal_to_fov(100.0, 640, &model);
+        assert!(fov > 2.0 * kb4_fold_theta(&ULTRAWIDE));
     }
 
     #[test]
@@ -584,6 +635,78 @@ mod tests {
         assert_eq!(max_render_theta(&KannalaBrandt4(ident)), PI);
         for theta in [0.1, 1.0, 2.0, 3.0] {
             assert!((kb4_invert_d(theta, &ident) - theta).abs() < 1e-12);
+        }
+    }
+
+    // One lens of a dual-fisheye 360 camera (3840x3840 per lens), as COLMAP
+    // stores it for OPENCV_FISHEYE. d(θ) peaks at 101.4°, 1861 px from the
+    // principal point: just inside the 1920 px half-width.
+    const FISHEYE_360: KannalaBrandt4Params = KannalaBrandt4Params {
+        k1: 0.06200,
+        k2: -0.00535,
+        k3: 0.00116,
+        k4: -0.00181,
+    };
+    const FISHEYE_360_FOCAL: (f64, f64) = (1048.10, 1048.84);
+    const FISHEYE_360_SIZE: u32 = 3840;
+
+    #[test]
+    fn fisheye_360_polynomial_folds_inside_the_image() {
+        let fold = kb4_fold_theta(&FISHEYE_360);
+        assert!((deg(fold) - 101.42).abs() < 0.1, "fold at {}°", deg(fold));
+
+        let fold_px = FISHEYE_360_FOCAL.0 * kb4_d(fold, &FISHEYE_360);
+        assert!((fold_px - 1860.8).abs() < 1.0, "fold radius {fold_px} px");
+        assert!(fold_px < FISHEYE_360_SIZE as f64 / 2.0);
+    }
+
+    #[test]
+    fn focal_survives_a_fold_inside_the_image() {
+        // The image edge is past the fold, so no angle maps to it and the fov
+        // is only a carrier for the focal. Saturating it at the fold brought
+        // the focal back as 1920 / d(fold) = 1081.47, 3.2% too long, for
+        // every view of this camera.
+        let (fx, fy) = FISHEYE_360_FOCAL;
+        let tpf = ThinPrismFisheye(ThinPrismFisheyeParams {
+            kb4: FISHEYE_360,
+            ..Default::default()
+        });
+        for model in [KannalaBrandt4(FISHEYE_360), tpf] {
+            for (focal, pixels) in [
+                (fx, FISHEYE_360_SIZE),
+                (fy, FISHEYE_360_SIZE),
+                (fx / 2.0, FISHEYE_360_SIZE / 2),
+                // Cropped so the edge is inside the fold: the ordinary branch.
+                (fx, 3552),
+            ] {
+                let fov = focal_to_fov(focal, pixels, &model);
+                let back = fov_to_focal(fov, pixels, &model);
+                assert!(
+                    (back - focal).abs() < 1e-9 * focal,
+                    "focal {focal} -> fov {}° -> focal {back}",
+                    deg(fov)
+                );
+            }
+
+            // What the rasteriser gets: `Camera::focal`, at the dataset size
+            // and at a downscaled training size.
+            let cam = Camera::new(
+                glam::Vec3::ZERO,
+                glam::Quat::IDENTITY,
+                focal_to_fov(fx, FISHEYE_360_SIZE, &model),
+                focal_to_fov(fy, FISHEYE_360_SIZE, &model),
+                glam::vec2(0.5, 0.5),
+                model,
+            );
+            let full = cam.focal(glam::UVec2::splat(FISHEYE_360_SIZE));
+            assert!((full.x as f64 - fx).abs() < 1e-3, "fx = {}", full.x);
+            assert!((full.y as f64 - fy).abs() < 1e-3, "fy = {}", full.y);
+            let half = cam.focal(glam::UVec2::splat(FISHEYE_360_SIZE / 2));
+            assert!((half.x as f64 - fx / 2.0).abs() < 1e-3, "fx = {}", half.x);
+
+            // The stored fov reaches past the fold; the cull does not.
+            assert!(cam.fov_x * 0.5 > max_render_theta(&model));
+            assert_eq!(max_render_theta(&model), kb4_fold_theta(&FISHEYE_360));
         }
     }
 }
