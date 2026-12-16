@@ -82,15 +82,13 @@ pub async fn run_cli_ui(
     // indicatif UI loop below consumes its output on the main task.
     let (tx, mut messages) = mpsc::unbounded_channel();
     let trainer = Actor::new("cli-trainer");
-    trainer
-        .run(move || async move {
-            while let Some(msg) = process.stream.next().await {
-                if tx.send(msg).is_err() {
-                    break;
-                }
+    let training = trainer.run(move || async move {
+        while let Some(msg) = process.stream.next().await {
+            if tx.send(msg).is_err() {
+                break;
             }
-        })
-        .detach();
+        }
+    });
 
     // Hold the actor for the lifetime of the UI loop; dropping it
     // would kill the pump.
@@ -285,6 +283,11 @@ pub async fn run_cli_ui(
             _ => {}
         }
     }
+
+    // A trainer panic also closes the channel; awaiting the handle re-raises it.
+    // Dropping the receiver first ends a pump that is still running.
+    drop(messages);
+    training.await;
 
     let duration_secs = Duration::from_secs(duration.as_secs());
     let _ = sp.println(format!(
