@@ -30,11 +30,6 @@ pub const BOUND_PERCENTILE: f32 = 0.8;
 
 const MIN_OPACITY: f32 = 1.0 / 255.0;
 
-/// Fraction of training after which the Mip-Splatting 3D-filter floor stops
-/// being recomputed and is held frozen (still applied), so splats settle
-/// against a fixed target instead of chasing a moving floor.
-const MIN_SCALE_FREEZE_FRAC: f32 = 0.9;
-
 /// The three per-parameter Adam states of a [`Splats`] module, owned directly
 /// so the trainer can update LR scaling every step and surgically edit the
 /// momentum tensors during refine — all GPU-side, no record round-trips.
@@ -463,12 +458,13 @@ impl SplatTrainer {
     }
 
     pub async fn refine(&mut self, iter: u32, splats: Splats) -> (Splats, RefineStats) {
-        let progress = iter as f32 / self.config.total_train_iters.max(1) as f32;
-        // Refine manipulates the canonical (un-floored) params, so bake the
-        // current 3D-filter floor into them first — split/clone/prune then see
-        // the splat's true scales with no double-apply. A freshly recomputed
-        // floor is attached at the end (below), once positions/count are known.
-        let splats = splats.bake_min_scale();
+        // Prune on what the splat really renders as, with the 3D-filter floor
+        // folded in. Everything else works on the raw params: folding the floor
+        // into them here would compound, as a new floor is attached below and
+        // folded in again at the next refine, growing and fading every splat.
+        let (opacities, scales) = (splats.opacities(), splats.scales());
+        let mut splats = splats;
+        splats.min_scale = None;
         let device = splats.device();
 
         let refiner = self
@@ -484,8 +480,7 @@ impl SplatTrainer {
             .optim
             .take()
             .expect("Can only refine after optimizer is initialized");
-        let alpha_mask = splats.opacities().lower_elem(MIN_OPACITY);
-        let scales = splats.scales();
+        let alpha_mask = opacities.lower_elem(MIN_OPACITY);
 
         // Note: we do NOT cull on a minimum scale. A genuinely flat splat
         // (a thin "pancake" representing a surface) legitimately has a tiny
@@ -631,17 +626,12 @@ impl SplatTrainer {
 
         // Recompute the per-splat 3D-filter floor against the new positions/
         // count and attach it — the floor is part of the splat from here until
-        // the next refine. Past the freeze fraction we stop refreshing and leave
-        // it baked in, so the tail settles against fixed params.
-        if progress < MIN_SCALE_FREEZE_FRAC {
-            // `splats` is already on the inner backend here, so `means()` is too.
-            // No-op when there are no view cameras (e.g. unit tests).
-            let means = splats.means();
-            if let Some(f) =
-                compute_min_scale(&means, &self.view_cams, self.config.min_scale_factor)
-            {
-                splats = splats.with_min_scale(f);
-            }
+        // the next refine.
+        // `splats` is already on the inner backend here, so `means()` is too.
+        // No-op when there are no view cameras (e.g. unit tests).
+        let means = splats.means();
+        if let Some(f) = compute_min_scale(&means, &self.view_cams, self.config.min_scale_factor) {
+            splats = splats.with_min_scale(f);
         }
 
         let splat_count = splats.num_splats();
