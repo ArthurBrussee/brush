@@ -625,4 +625,35 @@ mod tests {
         assert_vec3_close(eval[0].camera.position, glam::vec3(-1.0, -2.0, -3.0));
         assert_vec3_close(eval[1].camera.position, glam::Vec3::ZERO);
     }
+
+    #[tokio::test]
+    async fn fisheye_focal_survives_a_fold_inside_the_image() {
+        let dir = tempfile::tempdir().unwrap();
+        write_test_dataset(dir.path()).await;
+        // One lens of a dual-fisheye 360 camera. Its polynomial folds 1861 px
+        // from the principal point, inside the 1920 px half-width, so no fov
+        // reaches the image edge and the focal used to come back as 1081.5.
+        let cameras = "# Camera list with one line of data per camera:\n\
+                       #   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]\n\
+                       1 OPENCV_FISHEYE 3840 3840 1048.10 1048.84 1913.90 1915.05 \
+                       0.06200 -0.00535 0.00116 -0.00181\n";
+        tokio::fs::write(dir.path().join("sparse/0/cameras.txt"), cameras)
+            .await
+            .unwrap();
+
+        let result = load_test_dataset(dir.path(), None).await;
+        let views = &result.dataset.train.views;
+        assert_eq!(views.len(), 3);
+        let (fx, fy) = (1048.10f32, 1048.84f32);
+        for view in views.iter() {
+            let cam = &view.camera;
+            std::assert_matches!(cam.camera_model, CameraModel::KannalaBrandt4(_));
+            let focal = cam.focal(glam::uvec2(3840, 3840));
+            assert!((focal.x - fx).abs() < 1e-2, "fx = {}", focal.x);
+            assert!((focal.y - fy).abs() < 1e-2, "fy = {}", focal.y);
+            // Training usually runs downscaled: the focal scales with it.
+            let half = cam.focal(glam::uvec2(1920, 1920));
+            assert!((half.x - fx / 2.0).abs() < 1e-2, "fx = {}", half.x);
+        }
+    }
 }
