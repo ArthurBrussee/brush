@@ -144,6 +144,14 @@ impl CameraController {
             mouse_delta = egui::Vec2::ZERO;
         }
 
+        // Clamp per-frame pointer motion to the viewport size. Remote desktop
+        // sessions and some HiDPI setups can emit huge single-frame deltas,
+        // which would otherwise fling the camera. See
+        // https://github.com/ArthurBrussee/brush/issues/458
+        let max_delta = response.rect.width().max(response.rect.height());
+        mouse_delta.x = mouse_delta.x.clamp(-max_delta, max_delta);
+        mouse_delta.y = mouse_delta.y.clamp(-max_delta, max_delta);
+
         let lmb = response.dragged_by(egui::PointerButton::Primary);
         let rmb = response.dragged_by(egui::PointerButton::Secondary);
         let mmb = response.dragged_by(egui::PointerButton::Middle);
@@ -185,6 +193,10 @@ impl CameraController {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
         } else if look_fps {
             let axis = response.drag_delta();
+            let axis = egui::Vec2::new(
+                axis.x.clamp(-max_delta, max_delta),
+                axis.y.clamp(-max_delta, max_delta),
+            );
             let yaw = Quat::from_axis_angle(Vec3::NEG_Y, -axis.x * mouselook_speed);
             let new_rotation = yaw * self.rotation;
 
