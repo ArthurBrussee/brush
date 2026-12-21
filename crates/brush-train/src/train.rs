@@ -305,6 +305,7 @@ impl SplatTrainer {
                 ssim_weight: ssim_w,
                 composite_bg,
                 mask: masked_alpha,
+                mask_weight_sum: (masked_alpha && has_alpha).then_some(batch.alpha_weight_sum),
                 alpha_weight: if do_alpha_match {
                     self.config.match_alpha_weight
                 } else {

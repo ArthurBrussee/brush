@@ -318,7 +318,11 @@ mod kernels {
                 };
                 let base = ((local_y * SHARED_X + local_x) * 2u32) as usize;
                 s_tile[base] = pv;
-                s_tile[base + 1] = gt_eff;
+                s_tile[base + 1] = if mask && (oob || gt_a == F::cast_from(0.0_f32)) {
+                    F::cast_from(-1.0_f32)
+                } else {
+                    gt_eff
+                };
             }
         }
         sync_cube();
@@ -329,11 +333,14 @@ mod kernels {
         for pass in 0u32..2u32 {
             let ly = UNIT_POS_Y + pass * BLOCK_Y;
             if ly < SHARED_Y {
-                let mut sum_x = F::cast_from(0.0_f32);
-                let mut sum_x2 = F::cast_from(0.0_f32);
-                let mut sum_y = F::cast_from(0.0_f32);
-                let mut sum_y2 = F::cast_from(0.0_f32);
-                let mut sum_xy = F::cast_from(0.0_f32);
+                let zero = F::cast_from(0.0_f32);
+                let one = F::cast_from(1.0_f32);
+                let mut has_invalid_h = zero;
+                let mut sum_x = zero;
+                let mut sum_x2 = zero;
+                let mut sum_y = zero;
+                let mut sum_y2 = zero;
+                let mut sum_xy = zero;
                 #[unroll]
                 for d in 1u32..6u32 {
                     let w_d = gw::<F>(comptime![5u32 - d]);
@@ -343,6 +350,11 @@ mod kernels {
                     let yl = s_tile[il * 2 + 1];
                     let xr = s_tile[ir * 2];
                     let yr = s_tile[ir * 2 + 1];
+                    if mask {
+                        if yl < zero || yr < zero {
+                            has_invalid_h = one;
+                        }
+                    }
                     sum_x += (xl + xr) * w_d;
                     sum_x2 += (xl * xl + xr * xr) * w_d;
                     sum_y += (yl + yr) * w_d;
@@ -352,12 +364,22 @@ mod kernels {
                 let ic = (ly * SHARED_X + lx) as usize;
                 let xc = s_tile[ic * 2];
                 let yc = s_tile[ic * 2 + 1];
+                if mask {
+                    if yc < zero {
+                        has_invalid_h = one;
+                    }
+                }
                 let wc = gw::<F>(5u32);
                 sum_x += xc * wc;
                 sum_x2 += xc * xc * wc;
                 sum_y += yc * wc;
                 sum_y2 += yc * yc * wc;
                 sum_xy += xc * yc * wc;
+                if mask {
+                    if has_invalid_h > zero {
+                        sum_y = F::cast_from(-1.0_f32);
+                    }
+                }
                 let base = ((ly * BLOCK_X + UNIT_POS_X) * 5) as usize;
                 x_conv[base] = sum_x;
                 x_conv[base + 1] = sum_x2;
@@ -371,33 +393,49 @@ mod kernels {
         // Vertical 11-tap blur, then derive SSIM and emit L1 + SSIM loss.
         let ly = UNIT_POS_Y + HALO;
         let lx = UNIT_POS_X;
-        let mut out0 = F::cast_from(0.0_f32);
-        let mut out1 = F::cast_from(0.0_f32);
-        let mut out2 = F::cast_from(0.0_f32);
-        let mut out3 = F::cast_from(0.0_f32);
-        let mut out4 = F::cast_from(0.0_f32);
+        let zero_f = F::cast_from(0.0_f32);
+        let one_f = F::cast_from(1.0_f32);
+        let mut has_invalid_v = zero_f;
+        let mut out0 = zero_f;
+        let mut out1 = zero_f;
+        let mut out2 = zero_f;
+        let mut out3 = zero_f;
+        let mut out4 = zero_f;
         #[unroll]
         for d in 1u32..6u32 {
             let w_d = gw::<F>(comptime![5u32 - d]);
             let bt = (((ly - d) * BLOCK_X + lx) * 5) as usize;
             let bb = (((ly + d) * BLOCK_X + lx) * 5) as usize;
+            let yt = x_conv[bt + 2];
+            let yb = x_conv[bb + 2];
+            if mask {
+                if yt < zero_f || yb < zero_f {
+                    has_invalid_v = one_f;
+                }
+            }
             out0 += (x_conv[bt] + x_conv[bb]) * w_d;
             out1 += (x_conv[bt + 1] + x_conv[bb + 1]) * w_d;
-            out2 += (x_conv[bt + 2] + x_conv[bb + 2]) * w_d;
+            out2 += (yt + yb) * w_d;
             out3 += (x_conv[bt + 3] + x_conv[bb + 3]) * w_d;
             out4 += (x_conv[bt + 4] + x_conv[bb + 4]) * w_d;
         }
         let bc = ((ly * BLOCK_X + lx) * 5) as usize;
+        let yc_v = x_conv[bc + 2];
+        if mask {
+            if yc_v < zero_f {
+                has_invalid_v = one_f;
+            }
+        }
         let wc = gw::<F>(5u32);
         out0 += x_conv[bc] * wc;
         out1 += x_conv[bc + 1] * wc;
-        out2 += x_conv[bc + 2] * wc;
+        out2 += yc_v * wc;
         out3 += x_conv[bc + 3] * wc;
         out4 += x_conv[bc + 4] * wc;
 
-        let mut loss_out = F::cast_from(0.0_f32);
+        let mut loss_out = zero_f;
         if in_bounds {
-            let zero = F::cast_from(0.0_f32);
+            let zero = zero_f;
             let two = F::cast_from(2.0_f32);
             let mu1 = out0;
             let mu2 = out2;
@@ -415,14 +453,22 @@ mod kernels {
 
             let centre = ((UNIT_POS_Y + HALO) * SHARED_X + (UNIT_POS_X + HALO)) as usize;
             let p1 = s_tile[centre * 2];
-            let p2 = s_tile[centre * 2 + 1];
-            let l1 = F::abs(p1 - p2);
-            let mut loss_v = F::cast_from(l1_weight) * l1 + F::cast_from(ssim_weight) * val;
             if mask {
-                let (_, gt_a) = read_gt::<F>(gt_packed, c, pix_y, pix_x, false, w);
-                loss_v = loss_v * gt_a;
+                let (gt_c_ctr, gt_a_ctr) = read_gt::<F>(gt_packed, c, pix_y, pix_x, false, w);
+                let gt_eff_ctr = if composite {
+                    gt_c_ctr + (one_f - gt_a_ctr) * bg_c
+                } else {
+                    gt_c_ctr
+                };
+                let l1 = F::abs(p1 - gt_eff_ctr);
+                let ssim_val = if has_invalid_v > zero { zero } else { val };
+                let loss_v = F::cast_from(l1_weight) * l1 + F::cast_from(ssim_weight) * ssim_val;
+                loss_out = loss_v * gt_a_ctr;
+            } else {
+                let p2 = s_tile[centre * 2 + 1];
+                let l1 = F::abs(p1 - p2);
+                loss_out = F::cast_from(l1_weight) * l1 + F::cast_from(ssim_weight) * val;
             }
-            loss_out = loss_v;
         }
         if reduce {
             // Weighted per-tile sum; the host adds up the tiles. Keeps the
@@ -545,7 +591,11 @@ mod kernels {
                 };
                 let base = ((local_y * EXT_X_BWD + local_x) * 2u32) as usize;
                 buf_a[base] = pv;
-                buf_a[base + 1] = gt_eff;
+                buf_a[base + 1] = if mask && (oob || gt_a == F::cast_from(0.0_f32)) {
+                    F::cast_from(-1.0_f32)
+                } else {
+                    gt_eff
+                };
             }
         }
         sync_cube();
@@ -559,11 +609,14 @@ mod kernels {
                 let row_y = tid / SHARED_X_BWD;
                 let col_x = tid % SHARED_X_BWD;
                 let center = col_x + HALO;
-                let mut sum_x = F::cast_from(0.0_f32);
-                let mut sum_x2 = F::cast_from(0.0_f32);
-                let mut sum_y = F::cast_from(0.0_f32);
-                let mut sum_y2 = F::cast_from(0.0_f32);
-                let mut sum_xy = F::cast_from(0.0_f32);
+                let zero = F::cast_from(0.0_f32);
+                let one = F::cast_from(1.0_f32);
+                let mut has_invalid_h = zero;
+                let mut sum_x = zero;
+                let mut sum_x2 = zero;
+                let mut sum_y = zero;
+                let mut sum_y2 = zero;
+                let mut sum_xy = zero;
                 #[unroll]
                 for d in 1u32..6u32 {
                     let w_d = gw::<F>(comptime![5u32 - d]);
@@ -573,6 +626,11 @@ mod kernels {
                     let yl = buf_a[il + 1];
                     let xr = buf_a[ir];
                     let yr = buf_a[ir + 1];
+                    if mask {
+                        if yl < zero || yr < zero {
+                            has_invalid_h = one;
+                        }
+                    }
                     sum_x += (xl + xr) * w_d;
                     sum_x2 += (xl * xl + xr * xr) * w_d;
                     sum_y += (yl + yr) * w_d;
@@ -582,12 +640,22 @@ mod kernels {
                 let ic = ((row_y * EXT_X_BWD + center) * 2u32) as usize;
                 let xc = buf_a[ic];
                 let yc = buf_a[ic + 1];
+                if mask {
+                    if yc < zero {
+                        has_invalid_h = one;
+                    }
+                }
                 let wc = gw::<F>(5u32);
                 sum_x += xc * wc;
                 sum_x2 += xc * xc * wc;
                 sum_y += yc * wc;
                 sum_y2 += yc * yc * wc;
                 sum_xy += xc * yc * wc;
+                if mask {
+                    if has_invalid_h > zero {
+                        sum_y = F::cast_from(-1.0_f32);
+                    }
+                }
                 let base = ((row_y * SHARED_X_BWD + col_x) * 5u32) as usize;
                 buf_b[base] = sum_x;
                 buf_b[base + 1] = sum_x2;
@@ -609,31 +677,46 @@ mod kernels {
                 let part_x = tid % SHARED_X_BWD;
                 let center = part_y + HALO;
 
-                let mut out0 = F::cast_from(0.0_f32);
-                let mut out1 = F::cast_from(0.0_f32);
-                let mut out2 = F::cast_from(0.0_f32);
-                let mut out3 = F::cast_from(0.0_f32);
-                let mut out4 = F::cast_from(0.0_f32);
+                let zero = F::cast_from(0.0_f32);
+                let one = F::cast_from(1.0_f32);
+                let mut has_invalid_v = zero;
+                let mut out0 = zero;
+                let mut out1 = zero;
+                let mut out2 = zero;
+                let mut out3 = zero;
+                let mut out4 = zero;
                 #[unroll]
                 for d in 1u32..6u32 {
                     let w_d = gw::<F>(comptime![5u32 - d]);
                     let bt = (((center - d) * SHARED_X_BWD + part_x) * 5u32) as usize;
                     let bb = (((center + d) * SHARED_X_BWD + part_x) * 5u32) as usize;
+                    let yt = buf_b[bt + 2];
+                    let yb = buf_b[bb + 2];
+                    if mask {
+                        if yt < zero || yb < zero {
+                            has_invalid_v = one;
+                        }
+                    }
                     out0 += (buf_b[bt] + buf_b[bb]) * w_d;
                     out1 += (buf_b[bt + 1] + buf_b[bb + 1]) * w_d;
-                    out2 += (buf_b[bt + 2] + buf_b[bb + 2]) * w_d;
+                    out2 += (yt + yb) * w_d;
                     out3 += (buf_b[bt + 3] + buf_b[bb + 3]) * w_d;
                     out4 += (buf_b[bt + 4] + buf_b[bb + 4]) * w_d;
                 }
                 let bc = ((center * SHARED_X_BWD + part_x) * 5u32) as usize;
+                let yc_v = buf_b[bc + 2];
+                if mask {
+                    if yc_v < zero {
+                        has_invalid_v = one;
+                    }
+                }
                 let wc = gw::<F>(5u32);
                 out0 += buf_b[bc] * wc;
                 out1 += buf_b[bc + 1] * wc;
-                out2 += buf_b[bc + 2] * wc;
+                out2 += yc_v * wc;
                 out3 += buf_b[bc + 3] * wc;
                 out4 += buf_b[bc + 4] * wc;
 
-                let zero = F::cast_from(0.0_f32);
                 let two = F::cast_from(2.0_f32);
                 let mu1 = out0;
                 let mu2 = out2;
@@ -647,11 +730,11 @@ mod kernels {
                 let c_top = two * mu1 * mu2 + F::new(C1);
                 let d_top = two * sigma12 + F::new(C2);
                 // Preserve inv_ab's arithmetic: cd also controls the gradient clamp.
-                let inv_b = F::cast_from(1.0_f32) / b;
-                let inv_ab = F::cast_from(1.0_f32) / (a * b);
+                let inv_b = one / b;
+                let inv_ab = one / (a * b);
                 let cd = c_top * d_top * inv_ab;
                 let raw = cd;
-                let clamped = raw < F::cast_from(-1.0_f32) || raw > F::cast_from(1.0_f32);
+                let clamped = raw < F::cast_from(-1.0_f32) || raw > one;
 
                 let dmu1 = if clamped {
                     zero
@@ -664,12 +747,12 @@ mod kernels {
                 let (gy, gx, oob) = coords(tile_y0, tile_x0, part_y, part_x, HALO, h, w);
                 let mut chain = select(
                     oob,
-                    F::cast_from(0.0_f32),
+                    zero,
                     chain_at::<F>(dl_dpartials, c, gy, gx, h, w, F::cast_from(rgb_weight)),
                 );
                 if mask {
                     let (_unused, gt_a) = read_gt::<F>(gt_packed, c, gy, gx, oob, w);
-                    chain = chain * gt_a;
+                    chain = select(has_invalid_v > zero, zero, chain * gt_a);
                 }
 
                 let base = ((part_y * SHARED_X_BWD + part_x) * 3u32) as usize;
@@ -764,8 +847,9 @@ mod kernels {
             if mask {
                 chain_centre = chain_centre * gt_a;
             }
-            dl_dpred[pix_idx] = F::cast_from(ssim_weight) * ssim_grad
+            let out_grad = F::cast_from(ssim_weight) * ssim_grad
                 + F::cast_from(l1_weight) * l1_sign * chain_centre;
+            dl_dpred[pix_idx] = if mask && gt_a == zero { zero } else { out_grad };
         }
     }
 
@@ -816,8 +900,12 @@ pub struct ImageLossConfig {
     pub l1_weight: f32,
     pub ssim_weight: f32,
     pub composite_bg: Option<Vec3>,
-    /// If true, multiply each loss-map pixel by `gt.a`.
+    /// If true, multiply each loss-map pixel by `gt.a`, isolate SSIM windows
+    /// from zero-alpha boundary pixels, and normalize RGB over `mask_weight_sum`.
     pub mask: bool,
+    /// Optional sum of normalized mask weights (`sum(gt.a)`). When `mask` is
+    /// true and this is `Some(sum)`, RGB loss divides by `3 * sum` instead of `3 * H * W`.
+    pub mask_weight_sum: Option<f32>,
     /// Weight of the alpha-match term, `mean |pred.a - gt.a|`, added to the
     /// RGB mean when `pred` has 4 channels. Zero disables it: the alpha
     /// channel is then ignored and gets a zero gradient. The eval map's alpha
@@ -845,10 +933,19 @@ fn planes(cfg: &ImageLossConfig, cn: u32) -> u32 {
 }
 
 /// Weights that turn the per-tile channel sums into the loss: rgb averaged
-/// over `3·H·W`, alpha over `H·W` times its weight.
+/// over `3·sum(gt.a)` when `mask` and `mask_weight_sum` are set (or `3·H·W` otherwise).
 fn channel_weights(cfg: &ImageLossConfig, h: u32, w: u32) -> (f32, f32) {
     let pixels = (h * w) as f32;
-    (1.0 / (3.0 * pixels), cfg.alpha_weight / pixels)
+    let rgb_denom = if cfg.mask {
+        match cfg.mask_weight_sum {
+            Some(sum) if sum > 1e-6 => sum,
+            Some(_) => return (0.0, 0.0),
+            None => pixels,
+        }
+    } else {
+        pixels
+    };
+    (1.0 / (3.0 * rgb_denom), cfg.alpha_weight / pixels)
 }
 
 /// Backend hooks for the loss kernels. `pred` is `[H, W, C]` with 3 or 4

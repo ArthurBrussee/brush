@@ -7,7 +7,7 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::{
     config::LoadDatasetConfig,
-    scene::{Scene, SceneBatch, view_to_packed_data},
+    scene::{Scene, SceneBatch, view_to_packed_data_with_weight_sum},
 };
 
 /// Shared cache of GPU-ready scene batches. Each slot holds at most one
@@ -147,11 +147,13 @@ async fn run_loader(
                 .load()
                 .await
                 .expect("Scene loader failed to load an image");
-            let (img_packed, has_alpha) = view_to_packed_data(raw, view.image.alpha_mode());
+            let (img_packed, has_alpha, alpha_weight_sum) =
+                view_to_packed_data_with_weight_sum(raw, view.image.alpha_mode());
             let mut batch = SceneBatch {
                 img_packed,
                 has_alpha,
                 alpha_mode: view.image.alpha_mode(),
+                alpha_weight_sum,
                 camera: view.camera,
             };
 

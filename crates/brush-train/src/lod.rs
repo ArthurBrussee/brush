@@ -104,6 +104,7 @@ pub async fn compute_pup_scores(
             ssim_weight: 0.0,
             composite_bg: None,
             mask: false,
+            mask_weight_sum: None,
             alpha_weight: 0.0,
         };
         // Mean L1 over the RGB channels of the RGBA render.

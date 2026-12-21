@@ -95,6 +95,16 @@ impl Scene {
 /// widening to RGBA and packing all read the same pixel, so they cost one
 /// walk over the image and one allocation between them.
 pub fn view_to_packed_data(image: DynamicImage, alpha_mode: AlphaMode) -> (TensorData, bool) {
+    let (packed, has_alpha, _) = view_to_packed_data_with_weight_sum(image, alpha_mode);
+    (packed, has_alpha)
+}
+
+/// Pack an image into `[H, W]` u32 bytes and also return the sum of normalized
+/// alpha weights (`sum(a / 255.0)`) so masked losses can normalize over valid pixels.
+pub fn view_to_packed_data_with_weight_sum(
+    image: DynamicImage,
+    alpha_mode: AlphaMode,
+) -> (TensorData, bool, f32) {
     let _span = tracing::trace_span!("view_to_packed").entered();
     let (w, h) = (image.width(), image.height());
     let has_alpha = image.color().has_alpha();
@@ -107,23 +117,34 @@ pub fn view_to_packed_data(image: DynamicImage, alpha_mode: AlphaMode) -> (Tenso
     // u32 values >= 2^31). The kernel reads the same way (`val & 0xff` is
     // `r`, `>> 24` is `a`) — the signedness only affects the host-side
     // TensorData metadata, not the GPU bytes.
-    let packed: Vec<i32> = match image {
-        DynamicImage::ImageRgb8(img) => img
-            .pixels()
-            .map(|p| i32::from_le_bytes([p[0], p[1], p[2], 255]))
-            .collect(),
+    let (packed, weight_sum): (Vec<i32>, f32) = match image {
+        DynamicImage::ImageRgb8(img) => {
+            let sum = (w as f32) * (h as f32);
+            let buf = img
+                .pixels()
+                .map(|p| i32::from_le_bytes([p[0], p[1], p[2], 255]))
+                .collect();
+            (buf, sum)
+        }
         DynamicImage::ImageRgba8(img) => pack_rgba(&img, premultiply),
         // 16-bit, luma and cmyk sources are rare; normalise them first.
         other => pack_rgba(&other.into_rgba8(), premultiply),
     };
 
-    (TensorData::new(packed, [h as usize, w as usize]), has_alpha)
+    (
+        TensorData::new(packed, [h as usize, w as usize]),
+        has_alpha,
+        weight_sum,
+    )
 }
 
-fn pack_rgba(img: &image::RgbaImage, premultiply: bool) -> Vec<i32> {
-    img.pixels()
+fn pack_rgba(img: &image::RgbaImage, premultiply: bool) -> (Vec<i32>, f32) {
+    let mut alpha_u64 = 0u64;
+    let buf = img
+        .pixels()
         .map(|p| {
             let [r, g, b, a] = p.0;
+            alpha_u64 += a as u64;
             if premultiply {
                 // Multiply in byte space, before anything converts to float.
                 let mul = |c: u8| ((c as u16 * a as u16 + 127) / 255) as u8;
@@ -132,7 +153,8 @@ fn pack_rgba(img: &image::RgbaImage, premultiply: bool) -> Vec<i32> {
                 i32::from_le_bytes([r, g, b, a])
             }
         })
-        .collect()
+        .collect();
+    (buf, (alpha_u64 as f64 / 255.0) as f32)
 }
 
 #[derive(Clone, Debug)]
@@ -143,6 +165,8 @@ pub struct SceneBatch {
     /// should consume (mask weight, alpha-matching loss, bg compositing).
     pub has_alpha: bool,
     pub alpha_mode: AlphaMode,
+    /// Sum of normalized alpha weights (`sum(a / 255.0)`) across pixels.
+    pub alpha_weight_sum: f32,
     pub camera: Camera,
 }
 

@@ -59,6 +59,7 @@ fn ssim_only_cfg() -> ImageLossConfig {
         ssim_weight: 1.0,
         composite_bg: None,
         mask: false,
+        mask_weight_sum: None,
         alpha_weight: 0.0,
     }
 }
@@ -118,6 +119,7 @@ async fn image_loss_backward_runs() {
             ssim_weight: -0.2,
             composite_bg: None,
             mask: false,
+            mask_weight_sum: None,
             alpha_weight: 0.0,
         },
     );
@@ -153,6 +155,7 @@ async fn alpha_match_via_4ch_pred() {
         ssim_weight: 0.0,
         composite_bg: None,
         mask: false,
+        mask_weight_sum: None,
         alpha_weight: 1.0,
     };
     let map = image_loss_eval(pred.clone(), gt.clone(), cfg);
@@ -203,6 +206,7 @@ async fn partials_match_map_sums() {
         ssim_weight: 0.3,
         composite_bg: None,
         mask: false,
+        mask_weight_sum: None,
         alpha_weight: 1.0,
     };
     let map = image_loss_eval(pred.clone(), gt.clone(), cfg);
@@ -247,6 +251,7 @@ async fn partials_gradient_matches_finite_difference() {
         ssim_weight: 0.4,
         composite_bg: None,
         mask: false,
+        mask_weight_sum: None,
         alpha_weight: 1.0,
     };
     let tiles = w.div_ceil(TILE_SIZE) * h.div_ceil(TILE_SIZE);
@@ -297,4 +302,182 @@ async fn partials_gradient_matches_finite_difference() {
         "loss gradient mismatches:\n  {}",
         failed.join("\n  ")
     );
+}
+
+#[wasm_bindgen_test(unsupported = tokio::test)]
+async fn masked_loss_normalizes_by_valid_weight_and_isolates_ssim_boundary() {
+    let device =
+        burn::tensor::Device::from(brush_cube::test_helpers::test_device().await).autodiff();
+    let (h, w) = (32, 48);
+    let mut gt_bytes_a = make_pattern(h, w, 9, 13);
+    let mut gt_bytes_b = gt_bytes_a.clone();
+
+    // Left half valid (a = 255); right half ignored (a = 0) with completely different RGB!
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) * 4;
+            if x < w / 2 {
+                gt_bytes_a[idx + 3] = 255;
+                gt_bytes_b[idx + 3] = 255;
+            } else {
+                gt_bytes_a[idx] = 0;
+                gt_bytes_a[idx + 1] = 0;
+                gt_bytes_a[idx + 2] = 0;
+                gt_bytes_a[idx + 3] = 0;
+
+                gt_bytes_b[idx] = 250;
+                gt_bytes_b[idx + 1] = 10;
+                gt_bytes_b[idx + 2] = 200;
+                gt_bytes_b[idx + 3] = 0;
+            }
+        }
+    }
+
+    let mut pred_bytes = gt_bytes_a.clone();
+    // Perturb prediction uniformly on valid left half, and differently on ignored right half.
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) * 4;
+            if x < w / 2 {
+                pred_bytes[idx] = pred_bytes[idx].saturating_add(25);
+            } else {
+                pred_bytes[idx] = 123;
+            }
+        }
+    }
+    let mut pred_bytes_b = pred_bytes.clone();
+    for y in 0..h {
+        for x in (w / 2)..w {
+            let idx = (y * w + x) * 4;
+            pred_bytes_b[idx + 1] = 222;
+        }
+    }
+
+    let valid_sum = (h * (w / 2)) as f32;
+    let cfg = ImageLossConfig {
+        l1_weight: 0.8,
+        ssim_weight: -0.2,
+        composite_bg: None,
+        mask: true,
+        mask_weight_sum: Some(valid_sum),
+        alpha_weight: 0.0,
+    };
+
+    let pred_a = pred_from_bytes(&pred_bytes, h, w, &device).require_grad();
+    let gt_a = gt_packed_from_bytes(&gt_bytes_a, h, w, &device);
+    let loss_a_t = image_loss(pred_a.clone(), gt_a, cfg);
+    let grads_a = loss_a_t.clone().backward();
+    let loss_a = loss_a_t.into_scalar_async::<f32>().await.expect("loss_a");
+    let grad_a = to_vec(pred_a.grad(&grads_a).expect("grad_a")).await;
+
+    let pred_b = pred_from_bytes(&pred_bytes_b, h, w, &device).require_grad();
+    let gt_b = gt_packed_from_bytes(&gt_bytes_b, h, w, &device);
+    let loss_b_t = image_loss(pred_b.clone(), gt_b, cfg);
+    let grads_b = loss_b_t.clone().backward();
+    let loss_b = loss_b_t.into_scalar_async::<f32>().await.expect("loss_b");
+    let grad_b = to_vec(pred_b.grad(&grads_b).expect("grad_b")).await;
+
+    // Ignored right half (both GT and pred) must have zero effect on forward loss or valid gradients.
+    assert!(
+        (loss_a - loss_b).abs() < 1e-6,
+        "masked loss leaked ignored pixels: {loss_a} vs {loss_b}"
+    );
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..3 {
+                let i = (y * w + x) * 3 + c;
+                if x < w / 2 {
+                    assert!(
+                        (grad_a[i] - grad_b[i]).abs() < 1e-6,
+                        "valid pixel ({y},{x}) ch {c} grad leaked: {} vs {}",
+                        grad_a[i],
+                        grad_b[i]
+                    );
+                } else {
+                    assert_eq!(
+                        grad_a[i], 0.0,
+                        "ignored pixel ({y},{x}) ch {c} must have zero gradient, got {}",
+                        grad_a[i]
+                    );
+                }
+            }
+        }
+    }
+
+    // All-black mask (valid_sum == 0) must yield zero loss and zero gradients without NaN.
+    let zero_gt: Vec<u8> = vec![0; h * w * 4];
+    let pred_z = pred_from_bytes(&pred_bytes, h, w, &device).require_grad();
+    let gt_z = gt_packed_from_bytes(&zero_gt, h, w, &device);
+    let cfg_zero = ImageLossConfig {
+        mask_weight_sum: Some(0.0),
+        ..cfg
+    };
+    let loss_z_t = image_loss(pred_z.clone(), gt_z, cfg_zero);
+    let grads_z = loss_z_t.clone().backward();
+    let loss_z = loss_z_t.into_scalar_async::<f32>().await.expect("loss_z");
+    let grad_z = to_vec(pred_z.grad(&grads_z).expect("grad_z")).await;
+    assert_eq!(loss_z, 0.0);
+    assert!(grad_z.iter().all(|&g| g == 0.0));
+}
+
+#[wasm_bindgen_test(unsupported = tokio::test)]
+async fn masked_loss_gradient_matches_finite_difference_near_boundary() {
+    let device =
+        burn::tensor::Device::from(brush_cube::test_helpers::test_device().await).autodiff();
+    let (h, w) = (24, 40);
+    let bytes = make_pattern(h, w, 5, 1);
+    let mut bytes_b = make_pattern(h, w, 7, 11);
+    for y in 0..h {
+        for x in 0..w {
+            bytes_b[(y * w + x) * 4 + 3] = if x < w / 2 { 255 } else { 0 };
+        }
+    }
+
+    let mut rgb: Vec<f32> = bytes
+        .chunks_exact(4)
+        .flat_map(|p| [p[0], p[1], p[2]].map(|b| b as f32 / 255.0))
+        .collect();
+    for (i, v) in rgb.iter_mut().enumerate() {
+        *v = (*v + 0.017 * ((i % 7) as f32 + 1.0)).min(0.95);
+    }
+
+    let gt = gt_packed_from_bytes(&bytes_b, h, w, &device);
+    let cfg = ImageLossConfig {
+        l1_weight: 0.6,
+        ssim_weight: -0.4,
+        composite_bg: None,
+        mask: true,
+        mask_weight_sum: Some((h * (w / 2)) as f32),
+        alpha_weight: 0.0,
+    };
+
+    // Probe interior valid pixel, boundary-margin valid pixel (within 2px of mask edge), and masked-out pixel.
+    let probes = [(12, 8, 0), (12, 18, 1), (12, 22, 2)];
+    let eps = 2e-3_f32;
+    for (y, x, c) in probes {
+        let loss_of = |data: &[f32]| {
+            let pred = Tensor::<1>::from_floats(data, &device).reshape([h, w, 3]);
+            image_loss(pred, gt.clone(), cfg)
+        };
+        let pred = Tensor::<1>::from_floats(rgb.as_slice(), &device)
+            .reshape([h, w, 3])
+            .require_grad();
+        let grads = image_loss(pred.clone(), gt.clone(), cfg).backward();
+        let grad = to_vec(pred.grad(&grads).expect("grad")).await;
+
+        let i = (y * w + x) * 3 + c;
+        let mut plus = rgb.clone();
+        plus[i] += eps;
+        let mut minus = rgb.clone();
+        minus[i] -= eps;
+        let lp = loss_of(&plus).into_scalar_async::<f32>().await.expect("rb");
+        let lm = loss_of(&minus).into_scalar_async::<f32>().await.expect("rb");
+        let numerical = (lp - lm) / (2.0 * eps);
+        let analytical = grad[i];
+        let tol = 5e-3 + 0.02 * numerical.abs().max(analytical.abs());
+        assert!(
+            (numerical - analytical).abs() <= tol,
+            "masked pixel ({y},{x}) ch {c}: numerical {numerical:.4} vs analytical {analytical:.4}"
+        );
+    }
 }
