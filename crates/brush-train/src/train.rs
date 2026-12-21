@@ -205,6 +205,11 @@ impl SplatTrainer {
         self.bounds
     }
 
+    /// Resume the learning-rate schedule without claiming to restore Adam or RNG state.
+    pub fn set_start_iter(&mut self, completed_steps: u32) {
+        self.step_count = completed_steps;
+    }
+
     /// Supply per-train-view (world center, focal-px at native res) to enable
     /// the Mip-Splatting 3D filter (gated on `config.min_scale_factor > 0`).
     pub fn set_view_cams(&mut self, view_cams: Vec<(glam::Vec3, f32)>) {
