@@ -265,7 +265,7 @@ pub(crate) async fn train_stream(
             log::info!("LOD {current_lod}/{lod_levels}: Computing sensitivity scores...");
             let scores = compute_pup_scores(splats.clone(), &dataset.train, device).await;
             splats = decimate_to_count(splats, &scores, target_count).await;
-            slot.set(0, splats.clone());
+            slot.set_completed_step(0, splats.clone());
 
             let after = splats.num_splats();
             log::info!("LOD {current_lod}/{lod_levels}: {before} -> {after} splats");
@@ -346,7 +346,7 @@ pub(crate) async fn train_stream(
                 total_splats: splats.num_splats(),
             }
         };
-        slot.set(0, splats.clone());
+        slot.set_completed_step(if current_lod == 0 { iter + 1 } else { 0 }, splats.clone());
         let refine_dur = refine_start.elapsed();
 
         // We just finished iter 'iter', now starting iter + 1.
@@ -480,7 +480,8 @@ pub(crate) async fn train_stream(
         }
 
         const UPDATE_EVERY: u32 = 5;
-        if iter % UPDATE_EVERY == 0 || is_last_step {
+        let publish_splats = iter % UPDATE_EVERY == 0 || is_last_step;
+        if publish_splats {
             emitter
                 .emit(ProcessMessage::SplatsUpdated {
                     up_axis: None,
@@ -491,7 +492,9 @@ pub(crate) async fn train_stream(
                     scene_scale: trainer.bounds().median_size(),
                 })
                 .await;
+        }
 
+        if publish_splats || slot.reports_each_step() {
             let lod_progress = if current_lod > 0 {
                 Some((current_lod, lod_levels))
             } else {
