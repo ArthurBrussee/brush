@@ -156,6 +156,24 @@ impl BrushMessage {
             _ => None,
         }
     }
+
+    #[wasm_bindgen(getter, js_name = upAxis)]
+    pub fn up_axis(&self) -> Option<Vec<f32>> {
+        match &self.inner {
+            ProcessMessage::SplatsUpdated {
+                up_axis: Some(up), ..
+            } => Some(vec![up.x, up.y, up.z]),
+            _ => None,
+        }
+    }
+
+    #[wasm_bindgen(getter, js_name = sceneScale)]
+    pub fn scene_scale(&self) -> Option<f32> {
+        match &self.inner {
+            ProcessMessage::SplatsUpdated { scene_scale, .. } => Some(*scene_scale),
+            _ => None,
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -215,6 +233,14 @@ impl BrushSplats {
             sh_coeffs: tensor_buffer_js(self.inner.sh_coeffs.val())?,
             raw_opacities: tensor_buffer_js(self.inner.raw_opacities.val())?,
         })
+    }
+
+    /// Serialize this splat snapshot into a binary PLY buffer (`Uint8Array`).
+    #[wasm_bindgen(js_name = exportPly)]
+    pub async fn export_ply(&self) -> Result<Vec<u8>, JsValue> {
+        brush_serde::splat_to_ply(self.inner.clone(), None)
+            .await
+            .map_err(|e| js_err_str(&format!("{e:#}")))
     }
 }
 
@@ -304,6 +330,21 @@ impl BrushApp {
         let dir = rrfd::wasm::DirectoryHandle::from_handle(handle);
         let source = DataSource::PickedDirectory(dir, display_name);
 
+        let device = self.device_override.clone().unwrap_or_else(default_device);
+        let process = create_process_with_device(source, device, async move |init| {
+            bridge_config_callback(config_fn, init).await
+        });
+
+        Training {
+            stream: Mutex::new(process.stream),
+            splat_view: process.splat_view,
+        }
+    }
+
+    /// Start training from an HTTP/HTTPS URL (e.g. a local dataset `.zip` served by Tauri).
+    #[wasm_bindgen(js_name = startTrainingFromUrl)]
+    pub fn start_training_from_url(&self, url: String, config_fn: js_sys::Function) -> Training {
+        let source = DataSource::Url(url);
         let device = self.device_override.clone().unwrap_or_else(default_device);
         let process = create_process_with_device(source, device, async move |init| {
             bridge_config_callback(config_fn, init).await

@@ -7,7 +7,9 @@ readme.workspace = true
 license.workspace = true
 
 [features]
+default = []
 debug-validation = ["brush-train/debug-validation"]
+rerun = ["brush-rerun/rerun"]
 
 [dependencies]
 brush-render.path = "../brush-render"
