@@ -80,11 +80,22 @@ struct DynamicPly {
     vertex: Vec<DynamicPlyGaussian>,
 }
 
-async fn read_splat_data(splats: Splats) -> Result<DynamicPly, ExportError> {
+/// Owned host data. Encoding it on a worker cannot keep training tensors alive.
+pub struct PlySnapshot {
+    transforms: Vec<f32>,
+    raw_opacities: Vec<f32>,
+    sh_coeffs: Vec<f32>,
+    sh_degree: u32,
+    render_mip: bool,
+}
+
+pub async fn read_ply_snapshot(splats: Splats) -> Result<PlySnapshot, ExportError> {
+    let splats = splats.bake_min_scale();
     let data = Transaction::default()
         .register(splats.transforms.val())
         .register(splats.raw_opacities.val())
-        .register(splats.sh_coeffs.val().permute([0, 2, 1])) // Permute to inria format ([n, channel, coeffs]).
+        // Reorder on the CPU instead of allocating another full SH buffer on the GPU.
+        .register(splats.sh_coeffs.val())
         .execute_async()
         .await
         .map_err(|_fetch| ExportError::FetchFailed)?;
@@ -101,53 +112,28 @@ async fn read_splat_data(splats: Splats) -> Result<DynamicPly, ExportError> {
         .try_into()
         .map_err(|_convert| ExportError::DataConversion)?;
 
-    let sh_coeffs_num = sh_coeffs_for_degree(splats.sh_degree()) as usize;
-    let sh_degree = splats.sh_degree();
+    Ok(PlySnapshot {
+        transforms,
+        raw_opacities,
+        sh_coeffs,
+        sh_degree: splats.sh_degree(),
+        render_mip: splats.render_mip,
+    })
+}
 
-    // Calculate how many rest coefficients we should export based on the actual SH degree
-    // SH coefficients structure:
-    // - DC component (degree 0): f_dc_0, f_dc_1, f_dc_2 (always present)
-    // - Rest coefficients: f_rest_0 through f_rest_N (degree 1+)
-    //
-    // Total coefficients per channel = (degree + 1)^2
-    // Rest coefficients per channel = total - 1 (excluding DC component)
-    // Examples:
-    // - Degree 0: 1 total, 0 rest coefficients per channel
-    // - Degree 1: 4 total, 3 rest coefficients per channel
-    // - Degree 2: 9 total, 8 rest coefficients per channel
-    // - Degree 3: 16 total, 15 rest coefficients per channel
-    let coeffs_per_channel = sh_coeffs_for_degree(sh_degree) as usize;
-    let rest_coeffs_per_channel = coeffs_per_channel - 1;
-
-    let vertices = (0..splats.num_splats())
+fn into_ply(snapshot: PlySnapshot) -> DynamicPly {
+    let PlySnapshot { transforms, raw_opacities, sh_coeffs, sh_degree, .. } = snapshot;
+    let sh_coeffs_num = sh_coeffs_for_degree(sh_degree) as usize;
+    let vertices = (0..raw_opacities.len())
         .map(|i| {
-            let i = i as usize;
-            // Read SH data from [coeffs, channel] format
             let sh_start = i * sh_coeffs_num * 3;
             let sh_end = (i + 1) * sh_coeffs_num * 3;
             let splat_sh = &sh_coeffs[sh_start..sh_end];
-            let [sh_red, sh_green, sh_blue] = [
-                &splat_sh[0..sh_coeffs_num],
-                &splat_sh[sh_coeffs_num..sh_coeffs_num * 2],
-                &splat_sh[sh_coeffs_num * 2..sh_coeffs_num * 3],
-            ];
-            let sh_red_rest = if sh_red.len() > 1 && rest_coeffs_per_channel > 0 {
-                &sh_red[1..=rest_coeffs_per_channel]
-            } else {
-                &[]
-            };
-            let sh_green_rest = if sh_green.len() > 1 && rest_coeffs_per_channel > 0 {
-                &sh_green[1..=rest_coeffs_per_channel]
-            } else {
-                &[]
-            };
-            let sh_blue_rest = if sh_blue.len() > 1 && rest_coeffs_per_channel > 0 {
-                &sh_blue[1..=rest_coeffs_per_channel]
-            } else {
-                &[]
-            };
-
-            let rest_coeffs = [sh_red_rest, sh_green_rest, sh_blue_rest].concat();
+            // Brush stores RGB triples. PLY stores DC first, then each channel's higher orders.
+            let mut rest_coeffs = Vec::with_capacity(splat_sh.len() - 3);
+            for channel in 0..3 {
+                rest_coeffs.extend(splat_sh[3..].chunks_exact(3).map(|rgb| rgb[channel]));
+            }
             // transforms layout: means(3) + rotations(4) + log_scales(3) = stride 10
             let t = i * 10;
             // Normalize the quaternion before export.
@@ -170,25 +156,24 @@ async fn read_splat_data(splats: Splats) -> Result<DynamicPly, ExportError> {
                 rot_2: r2 / rn,
                 rot_3: r3 / rn,
                 opacity: raw_opacities[i],
-                f_dc_0: sh_red[0],
-                f_dc_1: sh_green[0],
-                f_dc_2: sh_blue[0],
+                f_dc_0: splat_sh[0],
+                f_dc_1: splat_sh[1],
+                f_dc_2: splat_sh[2],
                 rest_coeffs,
             }
         })
         .collect();
-    Ok(DynamicPly { vertex: vertices })
+    DynamicPly { vertex: vertices }
 }
 
 pub async fn splat_to_ply(splats: Splats, up_axis: Option<Vec3>) -> Result<Vec<u8>, ExportError> {
-    // Fold any 3D-filter floor into the stored scales/opacity so the ply holds
-    // ordinary derived values — the floor is never written as a separate field.
-    let splats = splats.bake_min_scale();
-    let sh_degree = splats.sh_degree();
-    let ply = read_splat_data(splats.clone()).await?;
+    encode_ply_snapshot(read_ply_snapshot(splats).await?, up_axis)
+}
 
-    let render_mode_str = if splats.render_mip { "mip" } else { "default" };
-
+pub fn encode_ply_snapshot(snapshot: PlySnapshot, up_axis: Option<Vec3>) -> Result<Vec<u8>, ExportError> {
+    let sh_degree = snapshot.sh_degree;
+    let render_mode_str = if snapshot.render_mip { "mip" } else { "default" };
+    let ply = into_ply(snapshot);
     let mut comments = vec!["Exported from Brush".to_owned()];
     if let Some(up) = up_axis {
         comments.push(format!("Vertical axis: {} {} {}", up.x, up.y, up.z));
@@ -251,7 +236,7 @@ mod tests {
             let splats = create_test_splats(degree);
             assert_eq!(splats.sh_degree(), degree);
 
-            let ply_data = read_splat_data(splats.clone()).await.unwrap();
+            let ply_data = into_ply(read_ply_snapshot(splats.clone()).await.unwrap());
             let expected_rest_coeffs = if degree == 0 {
                 0
             } else {

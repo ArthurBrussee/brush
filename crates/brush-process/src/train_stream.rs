@@ -134,7 +134,7 @@ pub(crate) async fn train_stream(
         (None, splats)
     };
 
-    let init_splats = init_splats.with_sh_degree(train_stream_config.model_config.sh_degree);
+    let mut splats = init_splats.with_sh_degree(train_stream_config.model_config.sh_degree);
 
     // If the metadata has an up axis prefer that, otherwise estimate the up direction.
     let up_axis = up_axis.or(Some(estimated_up));
@@ -142,16 +142,15 @@ pub(crate) async fn train_stream(
     // The trainer owns its working `splats` locally and publishes a
     // clone to the `Slot` after every modification (train
     // step, refine, LOD decimation).
-    let mut splats: Splats = init_splats.clone();
-    let bounds = get_splat_bounds(init_splats.clone(), BOUND_PERCENTILE).await;
+    let bounds = get_splat_bounds(splats.clone(), BOUND_PERCENTILE).await;
     slot.set(0, splats.clone());
     emitter
         .emit(ProcessMessage::SplatsUpdated {
             up_axis,
             frame: 0,
             total_frames: 1,
-            num_splats: init_splats.num_splats(),
-            sh_degree: init_splats.sh_degree(),
+            num_splats: splats.num_splats(),
+            sh_degree: splats.sh_degree(),
             scene_scale: bounds.median_size(),
         })
         .await;
@@ -208,7 +207,7 @@ pub(crate) async fn train_stream(
     let export_path = base_path.join(&export_path_str);
     // Normalize path components
     let export_path: PathBuf = export_path.components().collect();
-    let sh_degree = init_splats.sh_degree();
+    let sh_degree = splats.sh_degree();
 
     let training_steps = train_stream_config.train_config.total_train_iters;
     let lod_levels = train_stream_config.train_config.lod_levels;
@@ -311,6 +310,12 @@ pub(crate) async fn train_stream(
         // then strip back to inner so the viewer slot sees plain splats.
         // `step` immediately replaces `splats` with the returned value, so we
         // can move it here instead of cloning every iteration.
+        // The step-by-step host only reads the slot between stream polls.
+        // Release its reference before the optimizer writes the next model,
+        // so the previous SH tensor need not survive through refinement.
+        if slot.reports_each_step() {
+            slot.clear();
+        }
         let diff_splats = splats.train();
         let (new_diff_splats, stats) = trainer.step(batch, diff_splats).await;
         splats = new_diff_splats.valid();
@@ -388,7 +393,11 @@ pub(crate) async fn train_stream(
         // Export checkpoints
         #[cfg(not(target_family = "wasm"))]
         {
-            let should_export = if current_lod == 0 {
+            // Studio exports the final model after releasing the optimizer.
+            let should_export = if slot.reports_each_step() && lod_levels == 0
+                && process_config.export_every == u32::MAX {
+                false
+            } else if current_lod == 0 {
                 iter % process_config.export_every == 0 || (is_last_step && lod_levels == 0)
             } else {
                 is_last_step
