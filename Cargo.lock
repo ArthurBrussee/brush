@@ -1179,6 +1179,7 @@ dependencies = [
  "humantime",
  "indicatif",
  "indicatif-log-bridge",
+ "libc",
  "log",
  "tokio",
  "tokio-stream",
