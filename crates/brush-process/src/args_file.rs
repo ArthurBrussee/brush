@@ -143,6 +143,27 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test(unsupported = test)]
+    fn appearance_flags_override_a_saved_mode() {
+        for (first, last, grid) in [
+            ("--ppisp", "--bilateral-grid", true),
+            ("--bilateral-grid", "--ppisp", false),
+        ] {
+            let tc = TrainStreamConfig::parse_from(["brush", first, last]).train_config;
+            assert_eq!((tc.bilateral_grid, tc.ppisp), (grid, !grid));
+        }
+        let file = TrainStreamConfig::parse_from(["brush", "--ppisp", "--total-train-iters", "47"]);
+        let cli = TrainStreamConfig::parse_from(["brush", "--bilateral-grid"]);
+        let merged = merge_configs(&file, &cli);
+        assert!(merged.train_config.bilateral_grid && !merged.train_config.ppisp);
+        assert_eq!(merged.train_config.total_train_iters, 47);
+        assert!(
+            config_to_args(&merged)
+                .iter()
+                .any(|arg| arg == "--bilateral-grid")
+        );
+    }
+
+    #[wasm_bindgen_test(unsupported = test)]
     fn test_config_to_args_only_includes_changes() {
         let mut config = TrainStreamConfig::default();
         config.train_config.total_train_iters = 5000;
