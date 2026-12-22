@@ -72,6 +72,27 @@ pub async fn run_headless(
     run_cli_ui(process, train_stream_config).await
 }
 
+/// Ends the process with the outcome of a headless run, skipping the exit
+/// handlers. The GPU device and its instance live in statics for the life of
+/// the process, so the driver's exit handler would tear the driver down under
+/// its own worker threads, which crashes some NVIDIA drivers.
+#[cfg(not(target_family = "wasm"))]
+pub fn exit_headless(result: Result<(), anyhow::Error>) -> ! {
+    use std::io::Write;
+
+    let code = match result {
+        Ok(()) => 0,
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "Error: {error:?}");
+            1
+        }
+    };
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: `_exit` only ends the process.
+    unsafe { libc::_exit(code) }
+}
+
 /// Run the CLI: pin the trainer stream to a dedicated [`Actor`] thread,
 /// drive the indicatif UI on the main task.
 pub async fn run_cli_ui(
