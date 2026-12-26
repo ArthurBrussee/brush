@@ -30,7 +30,7 @@ struct JsonScene {
     /// Focal length y
     fl_y: Option<f64>,
 
-    /// Nerfstudio camera model: `"OPENCV"`, `"OPENCV_FISHEYE"`, or unset (pinhole).
+    /// Nerfstudio camera model: `"PINHOLE"`, `"OPENCV"`, `"OPENCV_FISHEYE"`, or unset (pinhole).
     camera_model: Option<String>,
     // Nerfstudio doesn't mention this in their format? But fine to include really.
     ply_file_path: Option<String>,
@@ -114,17 +114,19 @@ fn resolve_camera_model(
 ) -> Result<CameraModel, FormatError> {
     let f = |o: Option<f64>| o.unwrap_or(0.0) as f32;
     match model_name {
-        None | Some("PERSPECTIVE" | "perspective") => Ok(Pinhole),
-        Some("OPENCV" | "opencv") => Ok(RadialTangential8(RadialTangential8Params {
-            k1: f(k1),
-            k2: f(k2),
-            k3: 0.0,
-            k4: 0.0,
-            k5: 0.0,
-            k6: 0.0,
-            p1: f(p1),
-            p2: f(p2),
-        })),
+        None | Some("PERSPECTIVE" | "perspective" | "PINHOLE" | "SIMPLE_PINHOLE") => Ok(Pinhole),
+        Some("OPENCV" | "opencv" | "RADIAL" | "SIMPLE_RADIAL") => {
+            Ok(RadialTangential8(RadialTangential8Params {
+                k1: f(k1),
+                k2: f(k2),
+                k3: 0.0,
+                k4: 0.0,
+                k5: 0.0,
+                k6: 0.0,
+                p1: f(p1),
+                p2: f(p2),
+            }))
+        }
         Some("OPENCV_FISHEYE" | "opencv_fisheye") => Ok(KannalaBrandt4(KannalaBrandt4Params {
             k1: f(k1),
             k2: f(k2),
@@ -458,5 +460,36 @@ mod tests {
         assert!(views[0].image.path().ends_with(Path::new("train/r_0.png")));
         assert_eq!(result.warnings.len(), 1);
         assert!(result.warnings[0].contains("r_1"));
+    }
+
+    #[test]
+    fn resolves_nerfstudio_perspective_models() {
+        let resolve = |name| {
+            resolve_camera_model(
+                Some(name),
+                Some(0.1),
+                Some(0.02),
+                None,
+                None,
+                Some(0.003),
+                Some(0.004),
+            )
+        };
+
+        for name in ["PINHOLE", "SIMPLE_PINHOLE"] {
+            assert!(matches!(resolve(name), Ok(Pinhole)), "{name}");
+        }
+        // Nerfstudio reads all of these as a perspective camera with k1, k2, p1, p2.
+        for name in ["SIMPLE_RADIAL", "RADIAL", "OPENCV"] {
+            let Ok(RadialTangential8(params)) = resolve(name) else {
+                panic!("{name} should load as RadialTangential8");
+            };
+            assert_eq!(
+                [params.k1, params.k2, params.p1, params.p2],
+                [0.1, 0.02, 0.003, 0.004],
+                "{name}"
+            );
+        }
+        assert!(resolve("EQUIRECTANGULAR").is_err());
     }
 }
