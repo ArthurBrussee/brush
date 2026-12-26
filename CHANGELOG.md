@@ -4,6 +4,41 @@
 
 ### Highlights
 
+#### Depth supervision & lightweight depth formats
+
+Inverse-depth L1 supervision has been ported to the CubeCL rendering and training pipeline (based on [#497](https://github.com/ArthurBrussee/brush/pull/497)). Depth gradients are detached from splat opacity/alpha weights by default (`--detach-depth-weights true`) so depth supervision refines 3D splat positions without creating semi-transparent floaters.
+
+- **Supported depth formats** (discovered automatically in `depth/` by matching image stem, in priority order):
+  - **OpenEXR (`.exr`)**: pure-Rust `exr` decoding (float16/float32, prioritizing `Z`, `Y`, `depth`, `R`, or first channel).
+  - **16-bit grayscale PNG (`.png`)**: normalized to `[0, 1]`, with optional per-view calibration via `depth/depth_scale.json` (`{"<stem>": {"scale": f32, "offset": f32}}`) or automatic robust affine alignment (Theil-Sen) against COLMAP sparse 3D points.
+  - **TIFF (`.tiff` / `.tif`)**: full float32/float64/integer TIFF support with COLMAP median scale estimation.
+- **Automatic resolution matching**: lower-resolution depth maps are bilinearly resized on CPU to match training RGB dimensions while preserving invalid (`<= 0` / non-finite) depth masks cleanly.
+- **Decay schedules**: `--depth-loss-weight`, `--depth-decay` (`none`, `linear`, `cosine`), `--depth-decay-end-factor`, and `--detach-depth-weights` (exposed in both CLI and the training settings UI).
+
+#### Per-view appearance compensation (Bilateral Grid & PPISP)
+
+Added per-view appearance compensation modules (based on [#483](https://github.com/ArthurBrussee/brush/pull/483)) to handle exposure drift, vignetting, white-balance shifts, and camera response differences across multi-view captures:
+
+- **3D Bilateral Grid (`--bilateral-grid`)**: per-view `16×16×8` affine color grid with 3D total-variation smoothness regularization (`--bilateral-grid-lr`, `--bilateral-grid-tv-weight`).
+- **Physically-Plausible ISP (`--ppisp`)**: per-view log2 exposure gain, shared radial vignetting, per-view `3×3` color correction residual, and shared C1-continuous monotonic camera response function (`--ppisp-lr`, `--ppisp-reg-weight`).
+- Both modules initialize as exact identity, can be enabled individually or combined (`PPISP` followed by `BilateralGrid`), and are exposed in both CLI and the settings UI.
+
+#### Robust RGB photometric loss
+
+Extended the fused CubeCL `brush-loss` kernel (forward and backward) with outlier-resistant photometric losses to suppress glare and bright dust particles:
+
+- `--rgb-loss` (`l1`, `charbonnier`, `huber`) and `--rgb-loss-param` (`eps` for Charbonnier, `delta` for Huber), configurable via CLI and settings UI.
+
+#### Sidecar orchestration, VRAM guard & depth diagnostics
+
+- **Structured NDJSON progress streaming**: added `--json-progress` and `--json-progress-every <N>` (default `50`). When enabled, human logs are routed strictly to `stderr` while `stdout` emits immediately flushed single-line NDJSON events (`config`, `depth_init`, `progress`, `export`, `done`).
+- **Automatic VRAM safety guard**: added `--vram-budget-mb <MB>` to clamp `max_resolution`, `max_splats`, `sh_degree`, and `max_scene_batch_cache_size` for 6 GB (`<= 6500`) and 12 GB (`<= 12500`) GPU tiers while preserving stricter user values.
+- **Depth diagnostics**: startup logs report matched depth views and calibration status, and emit a warning when a `depth/` directory is present while `--depth-loss-weight` is `0.0`.
+
+#### Windows 11 CI & release builds
+
+Added `.github/workflows/build-windows.yml` to compile `brush-app` (`brush.exe`, retaining both the GUI viewer and CLI engine) in release mode for `x86_64-pc-windows-msvc`, smoke-test the binary, generate SHA-256 checksums, and publish artifacts and GitHub Releases automatically on pushes to `main`, `v*` version tags, or manual `workflow_dispatch`.
+
 #### Training performance
 
 Most of the loss and backward path was rewritten over the cycle. SSIM moved to a dedicated fused kernel and was then folded together with L1 into a single forward pass ([#394](https://github.com/ArthurBrussee/brush/pull/394), [#401](https://github.com/ArthurBrussee/brush/pull/401)). SSIM's saved-for-backward tensors are now recomputed on the fly ([#409](https://github.com/ArthurBrussee/brush/pull/409)). The per-splat backward early-outs for splats that don't actually contribute to any pixel ([#394](https://github.com/ArthurBrussee/brush/pull/394)). Internal gradients and buffers are sparse where they used to be dense ([#378](https://github.com/ArthurBrussee/brush/pull/378)). Ground-truth images are packed to u32 RGBA on the GPU with background compositing and masking folded into the loss kernel, roughly 4x less pixel-side memory plus a chain of mixed-dtype Burn ops gone ([#410](https://github.com/ArthurBrussee/brush/pull/410)). The radix sort was rewritten to be ~50% faster, which also lifted rendering ~10-15% ([#386](https://github.com/ArthurBrussee/brush/pull/386)). Loading throughput and peak memory both improved meaningfully ([#280](https://github.com/ArthurBrussee/brush/pull/280), [#325](https://github.com/ArthurBrussee/brush/pull/325)).

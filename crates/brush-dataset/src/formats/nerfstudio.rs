@@ -1,6 +1,6 @@
 use super::{
-    DatasetLoadResult, FormatError, find_depth_path, find_mask_path, load_depth_scale_map,
-    lookup_depth_scale, opengl_c2w_to_pose,
+    DatasetLoadResult, FormatError, build_depth_summary, find_depth_path, find_mask_path,
+    has_depth_directory, load_depth_scale_map, lookup_depth_scale, opengl_c2w_to_pose,
 };
 use crate::{
     Dataset,
@@ -371,6 +371,9 @@ async fn read_dataset_inner(
         eval_views.extend(val_views);
     }
 
+    let all_views: Vec<_> = train_views.iter().chain(eval_views.iter()).cloned().collect();
+    let depth_summary = build_depth_summary(&all_views, has_depth_directory(&vfs), false, None);
+
     let dataset = Dataset::from_views(train_views, eval_views);
 
     let load_args = load_args.clone();
@@ -394,6 +397,7 @@ async fn read_dataset_inner(
         init_splat,
         dataset,
         warnings,
+        depth_summary,
     })
 }
 

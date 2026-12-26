@@ -24,6 +24,8 @@ humantime.workspace = true
 log.workspace = true
 env_logger.workspace = true
 anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 # The binary needs a multi-thread runtime; the lib alone doesn't.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]

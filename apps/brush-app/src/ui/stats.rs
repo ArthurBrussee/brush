@@ -144,7 +144,10 @@ impl AppPane for StatsPanel {
                 TrainMessage::DoneTraining => {
                     self.training_complete = true;
                 }
-                TrainMessage::RefineStep { .. } => {}
+                TrainMessage::RefineStep { .. }
+                | TrainMessage::DepthSummary { .. }
+                | TrainMessage::Progress { .. }
+                | TrainMessage::Exported { .. } => {}
             },
             _ => {}
         }

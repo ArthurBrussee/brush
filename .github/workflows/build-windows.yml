@@ -3,6 +3,7 @@ name: Build Windows (brush.exe)
 on:
   push:
     branches: ["main"]
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       publish_release:
@@ -13,6 +14,10 @@ on:
         description: "GitHub Release tag to create/update"
         type: string
         default: "windows-latest"
+      release_notes:
+        description: "Optional extra notes prepended to the GitHub Release body"
+        type: string
+        default: ""
       rust_toolchain:
         description: "Rust toolchain version"
         type: string
@@ -93,30 +98,67 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-      - name: Publish rolling GitHub Release
+      - name: Publish GitHub Release
         if: ${{ github.event_name == 'push' || inputs.publish_release }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ inputs.release_tag || 'windows-latest' }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/') }}
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag || 'windows-latest' }}
+          CUSTOM_NOTES: ${{ inputs.release_notes || '' }}
           COMMIT_SHA: ${{ github.sha }}
           REF_NAME: ${{ github.ref_name }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           $tag = $env:RELEASE_TAG
+          $isTag = ($env:IS_TAG -eq "true")
           $shortSha = $env:COMMIT_SHA.Substring(0, 7)
           $timestamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'")
-          $notes = @(
-            "Automated Windows 11 (``x86_64-pc-windows-msvc``) release build of ``brush-app`` (``brush.exe``)."
+          $sha256 = (Get-Content -Raw "dist-win\brush.exe.sha256").Trim().Split(" ")[0]
+          $title = if ($isTag) { "Brush Windows x86_64 ($tag)" } else { "Brush Windows x86_64 ($shortSha)" }
+          $isPrerelease = (-not $isTag) -or ($tag -like "*-*")
+
+          $noteLines = [System.Collections.Generic.List[string]]::new()
+          if (-not [string]::IsNullOrWhiteSpace($env:CUSTOM_NOTES)) {
+            $noteLines.Add($env:CUSTOM_NOTES.Trim())
+            $noteLines.Add("")
+            $noteLines.Add("---")
+            $noteLines.Add("")
+          }
+
+          $defaultNotes = @(
+            "Windows 11 (``x86_64-pc-windows-msvc``) release build of ``brush-app`` (``brush.exe``), including both the interactive GUI viewer (``--with-viewer`` / standalone) and headless CLI training engine."
             ""
-            "- **Branch**: ``$($env:REF_NAME)``"
+            "### What's New"
+            ""
+            "- **Sidecar NDJSON Progress Streaming**: Added ``--json-progress`` and ``--json-progress-every <N>`` (default ``50``) so ``stdout`` emits only immediately flushed single-line NDJSON events (``config``, ``depth_init``, ``progress``, ``export``, ``done``) while human logs go strictly to ``stderr``."
+            "- **Automatic VRAM Safety Guard**: Added ``--vram-budget-mb <MB>`` (6 GB tier ``<= 6500`` caps ``max_resolution <= 1280``, ``max_splats <= 1500000``, ``sh_degree <= 2``, cache ``<= 2GiB``; 12 GB tier ``<= 12500`` caps ``max_resolution <= 1920``, ``max_splats <= 3800000``, cache ``<= 4GiB``) while preserving stricter user overrides."
+            "- **Depth Diagnostics**: Logs matched depth view counts and calibration status at startup, and warns if a ``depth/`` directory is present while ``--depth-loss-weight 0.0``."
+            "- **Inverse-Depth Supervision**: CubeCL inverse-depth L1 loss with detached opacity gradients (``--detach-depth-weights true`` by default) and configurable decay schedules (``--depth-loss-weight``, ``--depth-decay none|linear|cosine``, ``--depth-decay-end-factor``)."
+            "- **Lightweight Depth Formats & Auto-Resize**: Auto-discovers depth maps in ``depth/`` in priority order ``.exr`` (float16/float32, pure-Rust) -> ``.png`` (16-bit grayscale with optional ``depth/depth_scale.json`` or COLMAP Theil-Sen affine calibration) -> ``.tiff``/``.tif``, with masked bilinear CPU resizing."
+            "- **Per-View Appearance Compensation**: 3D Bilateral Grid (``--bilateral-grid``) and Physically-Plausible ISP (``--ppisp``) standalone or combined."
+            "- **Robust Photometric RGB Loss**: ``--rgb-loss charbonnier|huber|l1`` and ``--rgb-loss-param`` inside the fused CubeCL loss kernel."
+            ""
+            "### Example Usage"
+            ""
+            '```powershell'
+            '.\brush.exe path\to\colmap_dataset --vram-budget-mb 5200 --depth-loss-weight 0.1 --depth-decay cosine --ppisp --rgb-loss charbonnier --json-progress'
+            '```'
+            ""
+            "### Build Info"
+            ""
+            "- **Ref**: ``$($env:REF_NAME)``"
             "- **Commit**: ``$($env:COMMIT_SHA)``"
             "- **Built**: $timestamp"
+            "- **SHA-256 (``brush.exe``)**: ``$sha256``"
             "- **Workflow Run**: $($env:RUN_URL)"
-          ) -join "`n"
+          )
+          foreach ($line in $defaultNotes) {
+            $noteLines.Add($line)
+          }
 
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
-          Set-Content -Path $notesFile -Value $notes -Encoding utf8
+          Set-Content -Path $notesFile -Value ($noteLines -join "`n") -Encoding utf8
 
           $prevEap = $ErrorActionPreference
           $ErrorActionPreference = "Continue"
@@ -132,15 +174,20 @@ jobs:
               --clobber
             gh release edit $tag `
               --target $env:COMMIT_SHA `
-              --title "Brush Windows x86_64 ($shortSha)" `
+              --title $title `
               --notes-file $notesFile
           } else {
-            gh release create $tag `
-              "dist-win\brush.exe" `
-              "dist-win\brush.exe.sha256" `
-              "dist-win\brush-windows-x86_64.zip" `
-              --prerelease `
-              --target $env:COMMIT_SHA `
-              --title "Brush Windows x86_64 ($shortSha)" `
-              --notes-file $notesFile
+            $createArgs = @(
+              "release", "create", $tag,
+              "dist-win\brush.exe",
+              "dist-win\brush.exe.sha256",
+              "dist-win\brush-windows-x86_64.zip",
+              "--target", $env:COMMIT_SHA,
+              "--title", $title,
+              "--notes-file", $notesFile
+            )
+            if ($isPrerelease) {
+              $createArgs += "--prerelease"
+            }
+            & gh @createArgs
           }

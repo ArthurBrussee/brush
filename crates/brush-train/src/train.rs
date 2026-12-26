@@ -292,6 +292,8 @@ impl SplatTrainer {
             opacities,
             num_visible,
             loss_inner,
+            rgb_loss_inner,
+            depth_loss_inner,
             refine_weight,
             max_radius,
             coeffs_grad_sq,
@@ -373,6 +375,7 @@ impl SplatTrainer {
             let mut loss = image_loss(pred_image.clone(), gt_packed.clone(), cfg);
             #[cfg(target_family = "wasm")]
             let mut loss = image_loss(pred_image, gt_packed, cfg);
+            let rgb_loss_inner = loss.clone().inner();
 
             if let Some(reg_loss) = appearance_reg {
                 loss = loss + reg_loss;
@@ -381,6 +384,7 @@ impl SplatTrainer {
             // Inverse-depth L1 supervision (PR #497): normalizes accumulated
             // expected depth by rendered alpha (detached when `detach_depth_weights`
             // is enabled so depth loss moves positions without hollowing opacity).
+            let mut depth_loss_inner = None;
             if let (Some(pred_depth_w), Some(gt_depth_data)) = (pred_depth_weighted, batch.depth) {
                 let gt_depth_inner: Tensor<2> =
                     Tensor::from_data(gt_depth_data, &device.clone().inner());
@@ -403,6 +407,7 @@ impl SplatTrainer {
                 let inv_pred = pred_depth.clamp_min(1e-4).recip();
                 let inv_gt = gt_depth.clamp_min(1e-4).recip();
                 let depth_l1 = (inv_pred - inv_gt).abs().mul(valid_f).sum() / valid_count;
+                depth_loss_inner = Some(depth_l1.clone().inner());
                 loss = loss + depth_l1 * eff_depth_weight;
             }
 
@@ -441,6 +446,8 @@ impl SplatTrainer {
                 opacities,
                 diff_out.num_visible,
                 loss_inner,
+                rgb_loss_inner,
+                depth_loss_inner,
                 refine_weight,
                 max_radius,
                 coeffs_grad_sq,
@@ -556,6 +563,8 @@ impl SplatTrainer {
             lr_coeffs: self.config.lr_coeffs_dc,
             lr_opac: self.config.lr_opac,
             loss: loss_inner,
+            rgb_loss: rgb_loss_inner,
+            depth_loss: depth_loss_inner,
         };
 
         (splats, stats)

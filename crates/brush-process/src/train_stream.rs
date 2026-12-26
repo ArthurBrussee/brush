@@ -30,12 +30,14 @@ use web_time::{Duration, Instant};
 #[allow(clippy::large_stack_frames)]
 pub(crate) async fn train_stream(
     vfs: Arc<BrushVfs>,
-    train_stream_config: TrainStreamConfig,
+    mut train_stream_config: TrainStreamConfig,
     emitter: &Emitter,
     slot: SlotSender<Splats>,
     device: &crate::ProcessDevice,
 ) -> anyhow::Result<()> {
     log::info!("Start of training stream");
+
+    train_stream_config.apply_vram_budget();
 
     let visualize = VisualizeTools::new(train_stream_config.rerun_config.rerun_enabled).await;
 
@@ -66,6 +68,42 @@ pub(crate) async fn train_stream(
     }
 
     let dataset = load_result.dataset;
+    let depth_summary = load_result.depth_summary;
+    if depth_summary.matched > 0 || depth_summary.depth_dir_present {
+        log::info!(
+            "Depth maps: matched {}/{} views (calibrated={}, scale={:.4})",
+            depth_summary.matched,
+            depth_summary.total_views,
+            depth_summary.calibrated,
+            depth_summary.scale,
+        );
+    } else {
+        log::info!(
+            "Depth maps: matched 0/{} views (no depth/ directory detected)",
+            depth_summary.total_views,
+        );
+    }
+    if depth_summary.depth_dir_present
+        && train_stream_config.train_config.depth_loss_weight == 0.0
+    {
+        emitter
+            .emit(ProcessMessage::Warning {
+                error: anyhow::anyhow!(
+                    "Detected depth/ directory ({}/{} views matched), but --depth-loss-weight is 0.0. Pass --depth-loss-weight (e.g. 0.1) to enable depth supervision.",
+                    depth_summary.matched,
+                    depth_summary.total_views,
+                ),
+            })
+            .await;
+    }
+    emitter
+        .emit(ProcessMessage::TrainMessage(TrainMessage::DepthSummary {
+            matched: depth_summary.matched,
+            total_views: depth_summary.total_views,
+            calibrated: depth_summary.calibrated,
+            scale: depth_summary.scale,
+        }))
+        .await;
 
     log::info!("Log scene to rerun");
     if let Err(error) = visualize.log_scene(
@@ -250,8 +288,19 @@ pub(crate) async fn train_stream(
                 .await
                 .with_context(|| "Export at LOD boundary failed");
 
-                if let Err(error) = res {
-                    emitter.emit(ProcessMessage::Warning { error }).await;
+                match res {
+                    Ok(path) => {
+                        log::info!("Exported splats to {}", path.display());
+                        emitter
+                            .emit(ProcessMessage::TrainMessage(TrainMessage::Exported {
+                                iter: exp_iter,
+                                path,
+                            }))
+                            .await;
+                    }
+                    Err(error) => {
+                        emitter.emit(ProcessMessage::Warning { error }).await;
+                    }
                 }
             }
 
@@ -393,7 +442,8 @@ pub(crate) async fn train_stream(
         #[cfg(not(target_family = "wasm"))]
         {
             let should_export = if current_lod == 0 {
-                iter % process_config.export_every == 0 || (is_last_step && lod_levels == 0)
+                iter % process_config.export_every == 0
+                    || (is_last_step && (lod_levels == 0 || lod_refine_steps == 0))
             } else {
                 is_last_step
             };
@@ -418,8 +468,19 @@ pub(crate) async fn train_stream(
                 .await
                 .with_context(|| format!("Export at iteration {iter} failed"));
 
-                if let Err(error) = res {
-                    emitter.emit(ProcessMessage::Warning { error }).await;
+                match res {
+                    Ok(path) => {
+                        log::info!("Exported splats to {}", path.display());
+                        emitter
+                            .emit(ProcessMessage::TrainMessage(TrainMessage::Exported {
+                                iter: exp_iter,
+                                path,
+                            }))
+                            .await;
+                    }
+                    Err(error) => {
+                        emitter.emit(ProcessMessage::Warning { error }).await;
+                    }
                 }
             }
         }
@@ -481,6 +542,31 @@ pub(crate) async fn train_stream(
                     iter,
                 }))
                 .await;
+        }
+
+        if process_config.json_progress {
+            let json_every = u32::try_from(process_config.json_progress_every)
+                .unwrap_or(u32::MAX)
+                .max(1);
+            if iter.is_multiple_of(json_every) || is_last_step {
+                let loss_raw = stats.loss.into_scalar_async::<f32>().await.unwrap_or(0.0);
+                let rgb_raw = stats.rgb_loss.into_scalar_async::<f32>().await.unwrap_or(0.0);
+                let depth_raw = match stats.depth_loss {
+                    Some(d) => d.into_scalar_async::<f32>().await.unwrap_or(0.0),
+                    None => 0.0,
+                };
+                emitter
+                    .emit(ProcessMessage::TrainMessage(TrainMessage::Progress {
+                        iter,
+                        total_iters: train_stream_config.train_config.total_iters(),
+                        splats: refine.total_splats as usize,
+                        loss: sanitize_scalar(loss_raw),
+                        rgb_loss: sanitize_scalar(rgb_raw),
+                        depth_loss: sanitize_scalar(depth_raw),
+                        elapsed: train_duration,
+                    }))
+                    .await;
+            }
         }
 
         const UPDATE_EVERY: u32 = 5;
@@ -633,6 +719,10 @@ async fn run_eval(
     Ok(())
 }
 
+fn sanitize_scalar(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 // TODO: Want to support this on WASM somehow. Maybe have user pick a file once,
 // and write to it repeatedly?
 #[cfg(not(target_family = "wasm"))]
@@ -644,18 +734,19 @@ async fn export_checkpoint(
     total_steps: u32,
     up_axis: Option<glam::Vec3>,
     units_per_meter: f32,
-) -> Result<(), anyhow::Error> {
+) -> Result<PathBuf, anyhow::Error> {
     tokio::fs::create_dir_all(&export_path)
         .await
         .with_context(|| format!("Creating export directory {}", export_path.display()))?;
     let digits = ((total_steps as f64).log10().floor() as usize) + 1;
     let export_name = export_name.replace("{iter}", &format!("{iter:0digits$}"));
+    let full_path = export_path.join(&export_name);
     // Training runs in metres; write the file back in the dataset's units.
     let splat_data = brush_serde::splat_to_ply(splats.scaled(units_per_meter), up_axis)
         .await
         .context("Serializing splat data")?;
-    tokio::fs::write(export_path.join(&export_name), splat_data)
+    tokio::fs::write(&full_path, splat_data)
         .await
-        .context(format!("Failed to export ply {export_path:?}"))?;
-    Ok(())
+        .context(format!("Failed to export ply {full_path:?}"))?;
+    Ok(full_path)
 }

@@ -9,8 +9,8 @@ use crate::{
     Dataset,
     config::LoadDatasetConfig,
     formats::{
-        find_depth_path, find_image_by_name, find_mask_path, has_depth_directory,
-        load_depth_scale_map, lookup_depth_scale, split_eval_every,
+        build_depth_summary, find_depth_path, find_image_by_name, find_mask_path,
+        has_depth_directory, load_depth_scale_map, lookup_depth_scale, split_eval_every,
     },
     scene::{LoadImage, SceneView},
 };
@@ -330,9 +330,14 @@ async fn load_dataset_inner(
     let (dataset_res, (init_splat, points_map)) = tokio::join!(dataset, init);
     let (mut views, calibs, warnings) = dataset_res?;
 
-    if has_depth_dir && !points_map.is_empty() && views.iter().any(|v| v.image.has_depth()) {
-        estimate_colmap_depth_scales(&mut views, &calibs, &points_map).await;
-    }
+    let (calibrated_count, global_scale) =
+        if has_depth_dir && !points_map.is_empty() && views.iter().any(|v| v.image.has_depth()) {
+            estimate_colmap_depth_scales(&mut views, &calibs, &points_map).await
+        } else {
+            (0, None)
+        };
+    let depth_summary =
+        build_depth_summary(&views, has_depth_dir, calibrated_count > 0, global_scale);
 
     let (train_views, eval_views) = split_eval_every(views, load_args.eval_split_every);
     let dataset = Dataset::from_views(train_views, eval_views);
@@ -341,6 +346,7 @@ async fn load_dataset_inner(
         init_splat,
         dataset,
         warnings,
+        depth_summary,
     })
 }
 
@@ -430,7 +436,7 @@ async fn estimate_colmap_depth_scales(
     views: &mut [SceneView],
     calibs: &[ViewDepthCalibration],
     points3d: &HashMap<i64, glam::Vec3>,
-) {
+) -> (usize, Option<f32>) {
     let mut per_view_scales: Vec<Option<f32>> = vec![None; views.len()];
     let mut per_view_affines: Vec<Option<(f32, f32)>> = vec![None; views.len()];
     let mut all_ratios = Vec::new();
@@ -537,6 +543,7 @@ async fn estimate_colmap_depth_scales(
             global_scale.unwrap_or(1.0)
         );
     }
+    (calibrated, global_scale)
 }
 
 fn build_camera_model(colmap_camera: &ColmapCamera) -> CameraModel {

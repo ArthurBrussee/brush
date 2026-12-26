@@ -52,8 +52,13 @@ fn main() -> Result<(), anyhow::Error> {
 
                 brush_process::burn_init_setup().await;
 
+                let log_target = if args.train_stream.process_config.json_progress {
+                    env_logger::Target::Stderr
+                } else {
+                    env_logger::Target::Stdout
+                };
                 let logger = env_logger::Builder::from_default_env()
-                    .target(env_logger::Target::Stdout)
+                    .target(log_target)
                     .build();
                 let max = logger.filter();
                 crate::ui::log_panel::install_global_logger(Box::new(logger), max);

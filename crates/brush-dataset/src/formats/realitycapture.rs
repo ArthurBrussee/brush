@@ -1,6 +1,7 @@
 use super::{
-    DatasetLoadResult, FormatError, find_depth_path, find_image_by_name, find_mask_path,
-    load_depth_scale_map, lookup_depth_scale, opengl_c2w_to_pose, split_eval_every,
+    DatasetLoadResult, FormatError, build_depth_summary, find_depth_path, find_image_by_name,
+    find_mask_path, has_depth_directory, load_depth_scale_map, lookup_depth_scale,
+    opengl_c2w_to_pose, split_eval_every,
 };
 use crate::{
     Dataset,
@@ -159,12 +160,14 @@ async fn read_dataset_inner(
         views.push(SceneView { camera, image });
     }
 
+    let depth_summary = build_depth_summary(&views, has_depth_directory(&vfs), false, None);
     let (train_views, eval_views) = split_eval_every(views, load_args.eval_split_every);
 
     Ok(DatasetLoadResult {
         init_splat: None,
         dataset: Dataset::from_views(train_views, eval_views),
         warnings,
+        depth_summary,
     })
 }
 

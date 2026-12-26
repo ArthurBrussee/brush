@@ -21,10 +21,25 @@ pub mod realitycapture;
 
 use thiserror::Error;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DepthLoadSummary {
+    /// Number of loaded views (train + eval) that matched a depth file.
+    pub matched: usize,
+    /// Total number of loaded views (train + eval).
+    pub total_views: usize,
+    /// True if a `depth/` (or `depths/`) directory with at least one file exists in the dataset.
+    pub depth_dir_present: bool,
+    /// True if depth scale/affine calibration ran (COLMAP sparse alignment or `depth_scale.json`).
+    pub calibrated: bool,
+    /// Representative positive depth scale factor (`1.0` when uncalibrated/metric).
+    pub scale: f32,
+}
+
 pub struct DatasetLoadResult {
     pub init_splat: Option<SplatMessage>,
     pub dataset: Dataset,
     pub warnings: Vec<String>,
+    pub depth_summary: DepthLoadSummary,
 }
 
 #[derive(Error, Debug)]
@@ -117,6 +132,7 @@ pub async fn load_dataset(
         init_splat,
         dataset: result.dataset,
         warnings: result.warnings,
+        depth_summary: result.depth_summary,
     };
     scale_to_meters(result, load_args.units_per_meter)
 }
@@ -156,6 +172,9 @@ fn scale_to_meters(
     scale_scene(&mut result.dataset.train);
     if let Some(eval) = result.dataset.eval.as_mut() {
         scale_scene(eval);
+    }
+    if result.depth_summary.matched > 0 {
+        result.depth_summary.scale *= to_meters;
     }
 
     if let Some(init) = result.init_splat.as_mut() {
@@ -262,6 +281,51 @@ pub(crate) fn has_depth_directory(vfs: &BrushVfs) -> bool {
                 || c.as_os_str().eq_ignore_ascii_case("depths")
         })
     })
+}
+
+pub(crate) fn build_depth_summary(
+    views: &[SceneView],
+    depth_dir_present: bool,
+    calibrated_by_colmap: bool,
+    colmap_global_scale: Option<f32>,
+) -> DepthLoadSummary {
+    let total_views = views.len();
+    let mut matched = 0usize;
+    let mut explicit_any = false;
+    let mut scales = Vec::new();
+    for view in views {
+        if view.image.has_depth() {
+            matched += 1;
+            if view.image.has_explicit_depth_scale() {
+                explicit_any = true;
+            }
+            let s = view.image.depth_scale();
+            if s.is_finite() && s > 0.0 {
+                scales.push(s);
+            }
+        }
+    }
+    let median_scale = if scales.is_empty() {
+        1.0
+    } else {
+        scales.sort_by(f32::total_cmp);
+        let mid = scales.len() / 2;
+        if scales.len().is_multiple_of(2) {
+            0.5 * (scales[mid - 1] + scales[mid])
+        } else {
+            scales[mid]
+        }
+    };
+    let scale = colmap_global_scale
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(median_scale);
+    DepthLoadSummary {
+        matched,
+        total_views,
+        depth_dir_present,
+        calibrated: calibrated_by_colmap || explicit_any,
+        scale,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]

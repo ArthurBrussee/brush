@@ -21,7 +21,9 @@ pub struct TrainStepStats {
     pub lr_scale: f64,
     pub lr_coeffs: f64,
     pub lr_opac: f64,
-    // Non-autodiff inner tensor; consumers read the scalar lazily so disabled
+    // Non-autodiff inner tensors; consumers read scalars lazily so disabled
     // logging doesn't force a GPU readback.
     pub loss: Tensor<1>,
+    pub rgb_loss: Tensor<1>,
+    pub depth_loss: Option<Tensor<1>>,
 }
