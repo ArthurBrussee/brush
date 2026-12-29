@@ -13,6 +13,7 @@ use burn::tensor::{Distribution, Tensor};
 use glam::Vec3;
 use wasm_bindgen_test::wasm_bindgen_test;
 
+mod thin_prism_fisheye;
 mod tile_intersect;
 
 #[cfg(target_family = "wasm")]
