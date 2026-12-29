@@ -54,18 +54,21 @@ fn angular_projection(point: Vec3A) -> AngularProjection {
     // and (1/r d/dr)^2 s. Near the axis use the atan series to avoid
     // cancellation and retain the correct limiting mixed depth derivatives.
     let radial = if z > 0.0f32 && r2 < 0.01f32 * z * z {
-        let iz = 1.0f32 / z;
-        let iz2 = iz * iz;
-        let t = r2 * iz2;
-        let s = iz
+        let inv_z = 1.0f32 / z;
+        let inv_z2 = inv_z * inv_z;
+        let t = r2 * inv_z2;
+        let s = inv_z
             * (1.0f32
                 - t * (1.0f32 / 3.0f32
                     - t * (1.0f32 / 5.0f32 - t * (1.0f32 / 7.0f32 - t / 9.0f32))));
-        let a = iz
-            * iz2
+        let a = inv_z
+            * inv_z2
             * (-2.0f32 / 3.0f32
                 + t * (4.0f32 / 5.0f32 - t * (6.0f32 / 7.0f32 - t * 8.0f32 / 9.0f32)));
-        let c = iz * iz2 * iz2 * (8.0f32 / 5.0f32 - t * (24.0f32 / 7.0f32 - t * 48.0f32 / 9.0f32));
+        let c = inv_z
+            * inv_z2
+            * inv_z2
+            * (8.0f32 / 5.0f32 - t * (24.0f32 / 7.0f32 - t * 48.0f32 / 9.0f32));
         Vec3A::new(s, a, c)
     } else {
         let r = r2.sqrt();
