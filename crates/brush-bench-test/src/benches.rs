@@ -134,6 +134,8 @@ fn generate_training_batch(resolution: (u32, u32), camera_pos: Vec3) -> SceneBat
 
     SceneBatch {
         img_packed,
+        depth: None,
+        view_index: 0,
         has_alpha: false,
         alpha_mode: AlphaMode::Transparent,
         camera,

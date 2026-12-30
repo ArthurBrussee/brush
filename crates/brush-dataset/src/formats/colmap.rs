@@ -8,7 +8,10 @@ use super::{DatasetLoadResult, FormatError};
 use crate::{
     Dataset,
     config::LoadDatasetConfig,
-    formats::{find_image_by_name, find_mask_path, split_eval_every},
+    formats::{
+        build_depth_summary, find_depth_path, find_image_by_name, find_mask_path,
+        has_depth_directory, load_depth_scale_map, lookup_depth_scale, split_eval_every,
+    },
     scene::{LoadImage, SceneView},
 };
 use brush_render::kernels::camera_model::CameraModel;
@@ -141,6 +144,8 @@ async fn load_dataset_inner(
         .expect("colmap cameras file must have a parent")
         .to_path_buf();
 
+    let has_depth_dir = has_depth_directory(&vfs);
+
     // One actor for both halves of the colmap load — the camera/image
     // parse and the points3d parse run concurrently on the same thread
     // (no cross-stream GPU concerns; this is pure CPU/I/O).
@@ -153,17 +158,24 @@ async fn load_dataset_inner(
             .map(|cam| (cam.id, cam))
             .collect::<HashMap<_, _>>();
         let mut img_file = vfs.reader_at_path(&img_path).await?;
-        let img_infos = colmap_reader::read_images(&mut img_file, is_binary, false).await?;
+        let img_infos = colmap_reader::read_images(&mut img_file, is_binary, has_depth_dir).await?;
         let mut img_info_list = img_infos.into_iter().collect::<Vec<_>>();
         img_info_list.sort_by(|img_a, img_b| img_a.name.cmp(&img_b.name));
+
+        let depth_scale_map = if has_depth_dir {
+            load_depth_scale_map(&vfs).await
+        } else {
+            HashMap::new()
+        };
 
         log::info!("Loading {} images for colmap dataset", img_info_list.len());
 
         let mut views = Vec::new();
+        let mut calibs = Vec::new();
         let mut warnings = Vec::new();
 
         for img_info in img_info_list
-            .iter()
+            .into_iter()
             .step_by(load_args.subsample_frames.unwrap_or(1) as usize)
             .take(load_args.max_frames.unwrap_or(usize::MAX))
         {
@@ -192,6 +204,7 @@ async fn load_dataset_inner(
             };
 
             let mask_path = find_mask_path(&vfs, path);
+            let depth_path = find_depth_path(&vfs, path).map(Path::to_path_buf);
 
             // Convert w2c to c2w.
             let world_to_cam =
@@ -209,30 +222,43 @@ async fn load_dataset_inner(
                 continue;
             }
 
+            let depth_entry = lookup_depth_scale(&depth_scale_map, depth_path.as_deref(), path);
+            let (depth_scale, depth_offset, explicit_scale) =
+                depth_entry.map_or((1.0, 0.0, false), |e| (e.scale, e.offset, true));
             let image = LoadImage::new(
                 vfs.clone(),
                 path.to_path_buf(),
-                mask_path.map(|p| p.to_path_buf()),
+                mask_path.map(Path::to_path_buf),
                 load_args.max_resolution,
                 load_args.alpha_mode,
                 load_args.invert_masks,
-            );
+            )
+            .with_depth_affine(depth_path, depth_scale, depth_offset, explicit_scale);
 
+            if has_depth_dir {
+                calibs.push(ViewDepthCalibration {
+                    world_to_cam,
+                    cam_width: colmap_camera.width as f32,
+                    cam_height: colmap_camera.height as f32,
+                    points: img_info.points,
+                });
+            }
             views.push(SceneView { camera, image });
         }
 
-        let (train_views, eval_views) = split_eval_every(views, load_args.eval_split_every);
-
-        Result::<_, FormatError>::Ok((Dataset::from_views(train_views, eval_views), warnings))
+        Result::<_, FormatError>::Ok((views, calibs, warnings))
     });
 
-    let load_args = load_args.clone();
+    let load_args_init = load_args.clone();
 
     let init = actor.run(move || async move {
-        let points_path = vfs_init
+        let Some(points_path) = vfs_init
             .files_ending_in("points3d.txt")
             .chain(vfs_init.files_ending_in("points3d.bin"))
-            .find(|p| p.parent() == Some(points_dir.as_path()))?;
+            .find(|p| p.parent() == Some(points_dir.as_path()))
+        else {
+            return (None, HashMap::new());
+        };
         let is_binary = matches!(
             points_path.extension().and_then(|p| p.to_str()),
             Some("bin")
@@ -243,14 +269,22 @@ async fn load_dataset_inner(
             .await
             .expect("unreachable");
 
-        let step = load_args.subsample_points.unwrap_or(1) as usize;
-        let points_data = colmap_reader::read_points3d(&mut points_file, is_binary, false)
+        let step = load_args_init.subsample_points.unwrap_or(1) as usize;
+        let Ok(points_data) = colmap_reader::read_points3d(&mut points_file, is_binary, false)
             .await
-            .ok()?;
+        else {
+            return (None, HashMap::new());
+        };
 
         if points_data.is_empty() {
-            return None;
+            return (None, HashMap::new());
         }
+
+        let points_map: HashMap<i64, glam::Vec3> = if has_depth_dir {
+            points_data.iter().map(|p| (p.id, p.xyz)).collect()
+        } else {
+            HashMap::new()
+        };
 
         let positions: Vec<f32> = points_data
             .iter()
@@ -280,7 +314,7 @@ async fn load_dataset_inner(
             raw_opacities: None,
         };
 
-        Some(SplatMessage {
+        let splat_msg = SplatMessage {
             meta: ParseMetadata {
                 up_axis: None,
                 render_mode: None,
@@ -288,18 +322,228 @@ async fn load_dataset_inner(
                 progress: 1.0,
             },
             data,
-        })
+        };
+        (Some(splat_msg), points_map)
     });
 
     // Wait for both halves.
-    let (dataset, init) = tokio::join!(dataset, init);
-    let ((dataset, warnings), init_splat) = (dataset?, init);
+    let (dataset_res, (init_splat, points_map)) = tokio::join!(dataset, init);
+    let (mut views, calibs, warnings) = dataset_res?;
+
+    let (calibrated_count, global_scale) =
+        if has_depth_dir && !points_map.is_empty() && views.iter().any(|v| v.image.has_depth()) {
+            estimate_colmap_depth_scales(&mut views, &calibs, &points_map).await
+        } else {
+            (0, None)
+        };
+    let depth_summary =
+        build_depth_summary(&views, has_depth_dir, calibrated_count > 0, global_scale);
+
+    let (train_views, eval_views) = split_eval_every(views, load_args.eval_split_every);
+    let dataset = Dataset::from_views(train_views, eval_views);
 
     Ok(DatasetLoadResult {
         init_splat,
         dataset,
         warnings,
+        depth_summary,
     })
+}
+
+struct ViewDepthCalibration {
+    world_to_cam: glam::Affine3A,
+    cam_width: f32,
+    cam_height: f32,
+    points: Option<colmap_reader::ImagePointData>,
+}
+
+fn robust_median(vals: &mut [f32]) -> Option<f32> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(f32::total_cmp);
+    let med = vals[vals.len() / 2];
+    if !med.is_finite() || med <= 0.0 {
+        return None;
+    }
+    let mut inliers: Vec<f32> = vals
+        .iter()
+        .copied()
+        .filter(|&v| v >= med * 0.25 && v <= med * 4.0)
+        .collect();
+    if inliers.is_empty() {
+        return Some(med);
+    }
+    inliers.sort_by(f32::total_cmp);
+    Some(inliers[inliers.len() / 2])
+}
+
+/// Robust Theil-Sen affine estimator fitting `colmap_z ≈ scale * map_z + offset`
+/// for uncalibrated normalized `[0, 1]` PNG depth maps.
+fn robust_affine_fit(pairs: &[(f32, f32)]) -> Option<(f32, f32)> {
+    if pairs.len() < 8 {
+        return None;
+    }
+    // Deterministically cap pairwise slope samples so calibration stays fast.
+    let stride = (pairs.len() / 96).max(1);
+    let sub: Vec<(f32, f32)> = pairs.iter().step_by(stride).copied().collect();
+    let mut slopes = Vec::new();
+    for i in 0..sub.len() {
+        let (x0, y0) = sub[i];
+        for &(x1, y1) in &sub[i + 1..] {
+            let dx = x1 - x0;
+            if dx.abs() > 1e-3 {
+                let s = (y1 - y0) / dx;
+                if s.is_finite() && s > 0.0 {
+                    slopes.push(s);
+                }
+            }
+        }
+    }
+    let scale = robust_median(&mut slopes)?;
+    let mut offsets: Vec<f32> = pairs
+        .iter()
+        .map(|&(x, y)| y - scale * x)
+        .filter(|o| o.is_finite())
+        .collect();
+    if offsets.is_empty() {
+        return None;
+    }
+    offsets.sort_by(f32::total_cmp);
+    let offset = offsets[offsets.len() / 2];
+    if !offset.is_finite() {
+        return None;
+    }
+    // Reject degenerate fits that would drive a large fraction of valid samples <= 0.
+    let positive_preds = pairs
+        .iter()
+        .filter(|&&(x, _)| scale * x + offset > 1e-4)
+        .count();
+    if positive_preds * 4 < pairs.len() * 3 {
+        return None;
+    }
+    Some((scale, offset))
+}
+
+/// Align depth maps to COLMAP scene units using 2D-3D sparse correspondences.
+/// - For EXR/TIFF and `depth_scale.json`-calibrated PNGs, estimates a robust
+///   median multiplicative ratio `colmap_z / map_z` (per-view if >= 8 points,
+///   else global median if >= 5, else keeps `1.0`).
+/// - For uncalibrated normalized 16-bit PNGs, estimates a robust affine
+///   `(scale, offset)` transform (`map_z * scale + offset ≈ colmap_z`) when
+///   `>= 8` correspondences exist, falling back to scale-only alignment.
+async fn estimate_colmap_depth_scales(
+    views: &mut [SceneView],
+    calibs: &[ViewDepthCalibration],
+    points3d: &HashMap<i64, glam::Vec3>,
+) -> (usize, Option<f32>) {
+    let mut per_view_scales: Vec<Option<f32>> = vec![None; views.len()];
+    let mut per_view_affines: Vec<Option<(f32, f32)>> = vec![None; views.len()];
+    let mut all_ratios = Vec::new();
+
+    for (idx, (view, calib)) in views.iter().zip(calibs).enumerate() {
+        if !view.image.has_depth() || calib.cam_width <= 0.0 || calib.cam_height <= 0.0 {
+            continue;
+        }
+        let Some(pts) = &calib.points else {
+            continue;
+        };
+        if pts.xys.is_empty() {
+            continue;
+        }
+        let Ok(Some((dw, dh, depth_data))) = view.image.load_depth_raw().await else {
+            continue;
+        };
+        if dw == 0 || dh == 0 {
+            continue;
+        }
+
+        let explicit = view.image.has_explicit_depth_scale();
+        let uncalibrated_png = view.image.is_png_depth() && !explicit;
+        let pre_scale = view.image.depth_scale();
+        let pre_offset = view.image.depth_offset();
+
+        let mut ratios = Vec::new();
+        let mut pairs = Vec::new();
+        for (&xy, &pt_id) in pts.xys.iter().zip(&pts.point3d_ids) {
+            if pt_id < 0 {
+                continue;
+            }
+            let Some(&xyz) = points3d.get(&pt_id) else {
+                continue;
+            };
+            let cam_pt = calib.world_to_cam.transform_point3(xyz);
+            if !cam_pt.z.is_finite() || cam_pt.z <= 1e-4 {
+                continue;
+            }
+            let u = xy.x / calib.cam_width;
+            let v = xy.y / calib.cam_height;
+            if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+                continue;
+            }
+            let px = ((u * dw as f32) as usize).min(dw as usize - 1);
+            let py = ((v * dh as f32) as usize).min(dh as usize - 1);
+            let raw_z = depth_data[py * dw as usize + px];
+            if !raw_z.is_finite() || raw_z <= 1e-4 {
+                continue;
+            }
+            let map_z = if explicit {
+                raw_z * pre_scale + pre_offset
+            } else {
+                raw_z
+            };
+            if !map_z.is_finite() || map_z <= 1e-4 {
+                continue;
+            }
+            if uncalibrated_png {
+                pairs.push((raw_z, cam_pt.z));
+            }
+            let ratio = cam_pt.z / map_z;
+            if ratio.is_finite() && ratio > 0.0 {
+                ratios.push(ratio);
+            }
+        }
+
+        if uncalibrated_png && pairs.len() >= 8 {
+            per_view_affines[idx] = robust_affine_fit(&pairs);
+        }
+        if ratios.len() >= 8 {
+            let mut local = ratios.clone();
+            per_view_scales[idx] = robust_median(&mut local);
+        }
+        all_ratios.extend(ratios);
+    }
+
+    let global_scale = if all_ratios.len() >= 5 {
+        robust_median(&mut all_ratios)
+    } else {
+        None
+    };
+
+    let mut calibrated = 0usize;
+    for (idx, view) in views.iter_mut().enumerate() {
+        if !view.image.has_depth() {
+            continue;
+        }
+        if let Some((scale, offset)) = per_view_affines[idx] {
+            view.image.set_depth_affine(scale, offset);
+            calibrated += 1;
+        } else if let Some(scale) = per_view_scales[idx].or(global_scale)
+            && scale.is_finite()
+            && scale > 0.0
+        {
+            view.image.scale_depth(scale);
+            calibrated += 1;
+        }
+    }
+
+    if calibrated > 0 {
+        log::info!(
+            "Calibrated depth scale from COLMAP sparse points for {calibrated} views (global median={:.4})",
+            global_scale.unwrap_or(1.0)
+        );
+    }
+    (calibrated, global_scale)
 }
 
 fn build_camera_model(colmap_camera: &ColmapCamera) -> CameraModel {
@@ -624,5 +868,26 @@ mod tests {
         assert_vec3_close(train[0].camera.position, expected_train_pos);
         assert_vec3_close(eval[0].camera.position, glam::vec3(-1.0, -2.0, -3.0));
         assert_vec3_close(eval[1].camera.position, glam::Vec3::ZERO);
+    }
+
+    #[test]
+    fn robust_affine_fit_recovers_scale_and_offset() {
+        let mut pairs: Vec<(f32, f32)> = (1..=12)
+            .map(|i| {
+                let x = i as f32 / 15.0;
+                (x, 8.0 * x + 1.25)
+            })
+            .collect();
+        // Inject an outlier correspondence.
+        pairs.push((0.5, 99.0));
+        let (scale, offset) = super::robust_affine_fit(&pairs).expect("affine fit should succeed");
+        assert!(
+            (scale - 8.0).abs() < 1e-3,
+            "expected scale ~8.0, got {scale}"
+        );
+        assert!(
+            (offset - 1.25).abs() < 1e-3,
+            "expected offset ~1.25, got {offset}"
+        );
     }
 }

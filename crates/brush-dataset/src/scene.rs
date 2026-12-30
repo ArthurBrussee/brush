@@ -139,6 +139,10 @@ fn pack_rgba(img: &image::RgbaImage, premultiply: bool) -> Vec<i32> {
 pub struct SceneBatch {
     /// `[H, W]` u32, each entry packs `[r g b a]` u8.
     pub img_packed: TensorData,
+    /// Optional `[H, W]` f32 metric depth map (`0.0` marks invalid/masked pixels).
+    pub depth: Option<TensorData>,
+    /// Index of this view in `Scene::views` (used by per-view appearance models).
+    pub view_index: usize,
     /// True when the source image had an alpha channel that the trainer
     /// should consume (mask weight, alpha-matching loss, bg compositing).
     pub has_alpha: bool,
@@ -147,11 +151,11 @@ pub struct SceneBatch {
 }
 
 impl SceneBatch {
-    /// Host bytes the packed image occupies.
+    /// Host bytes the packed image (and optional depth map) occupy.
     pub fn packed_bytes(&self) -> u64 {
-        self.img_packed
-            .as_bytes()
-            .len()
+        let img_bytes = self.img_packed.as_bytes().len();
+        let depth_bytes = self.depth.as_ref().map_or(0, |d| d.as_bytes().len());
+        (img_bytes + depth_bytes)
             .try_into()
             .expect("shouldn't exceed ~18 Exabytes...")
     }

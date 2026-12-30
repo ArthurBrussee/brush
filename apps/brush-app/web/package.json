@@ -6,9 +6,10 @@
   "scripts": {
     "build:wasm-dev": "wasm-pack build .. --dev --target bundler --out-dir web/pkg",
     "build:wasm-release": "wasm-pack build .. --release --target bundler --out-dir web/pkg",
-    "dev": "npm run build:wasm-dev && vite",
-    "build": "npm run build:wasm-release && cross-env BRUSH_BASE_PATH=/brush-demo vite build",
-    "preview": "vite preview"
+    "dev": "vite --host 0.0.0.0 --port 3000",
+    "build": "vite build",
+    "lint": "tsc --noEmit",
+    "preview": "vite preview --host 0.0.0.0 --port 3000"
   },
   "dependencies": {
     "@types/three": "^0.175.0",

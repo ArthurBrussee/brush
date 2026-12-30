@@ -51,11 +51,12 @@ mod bwd_ops {
 
     #[burn::backend::backend_extension(Cube, Fusion)]
     pub(crate) trait SplatBwdOps: Backend {
-        /// Returns sparse `v_combined` `[num_visible, 10]` indexed by
-        /// `compact_gid`: eight projected-splat gradients, then the raw opacity
-        /// gradient and the refinement weight.
-        #[allow(clippy::too_many_arguments)]
-        #[fusion(dtype = v_output, shape = Shape::new([projected_splats[0], 10]))]
+        /// Returns sparse `v_combined` `[num_visible, 10]` (or `11` when
+        /// rendering depth) indexed by `compact_gid`: eight projected-splat
+        /// gradients, raw opacity gradient, refinement weight, and optional
+        /// camera-space depth gradient.
+        #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+        #[fusion(dtype = v_output, shape = Shape::new([projected_splats[0], if *render_depth { 11 } else { 10 }]))]
         fn rasterize_bwd(
             out_img: FloatTensor<Self>,
             projected_splats: FloatTensor<Self>,
@@ -65,6 +66,8 @@ mod bwd_ops {
             img_size: glam::UVec2,
             v_output: FloatTensor<Self>,
             smooth_cutoff: bool,
+            render_depth: bool,
+            detach_depth_weights: bool,
         ) -> FloatTensor<Self>;
 
         /// Writes a zero row, then one row per visible splat in `compact_gid`
@@ -83,6 +86,7 @@ mod bwd_ops {
             project_uniforms: ProjectUniforms,
             render_mode: SplatRenderMode,
             v_combined: FloatTensor<Self>,
+            render_depth: bool,
         ) -> SplatGrads<Self>;
     }
 }
@@ -100,6 +104,7 @@ fn project_bwd_metadata(
     project_uniforms: &ProjectUniforms,
     _render_mode: &SplatRenderMode,
     _v_combined: &TensorSpec,
+    _render_depth: &bool,
 ) -> SplatGradsMetadata {
     let rows = project_uniforms.num_visible as usize + 1;
     let coeffs = sh_coeffs_for_degree(project_uniforms.sh_degree) as usize;
@@ -166,6 +171,9 @@ impl<B: Backend + SplatBwdOps> Backward<B, NUM_BWD_ARGS> for RenderBackwards {
             coeffs_grad_sq_parent,
         ] = ops.parents;
 
+        let render_depth = state.pass.render_depth();
+        let detach_depth_weights = state.pass.detach_depth_weights();
+
         let v_combined = B::rasterize_bwd(
             state.out_img,
             state.projected_splats,
@@ -175,6 +183,8 @@ impl<B: Backend + SplatBwdOps> Backward<B, NUM_BWD_ARGS> for RenderBackwards {
             state.img_size,
             v_output,
             state.pass.smooth_cutoff(),
+            render_depth,
+            detach_depth_weights,
         );
 
         let splat_grads = B::project_bwd(
@@ -187,6 +197,7 @@ impl<B: Backend + SplatBwdOps> Backward<B, NUM_BWD_ARGS> for RenderBackwards {
             state.project_uniforms,
             state.render_mode,
             v_combined,
+            render_depth,
         );
 
         // The kernels write compact gradients with a zero row in front, and
@@ -265,6 +276,27 @@ pub async fn render_splats(
         img_size,
         background,
         crate::gaussian_splats::RasterPass::Backward,
+    )
+    .await
+}
+
+/// Render splats on a differentiable device with a 5th expected-depth channel
+/// (`[H, W, 5]`: `[R, G, B, A, sum(T_i * alpha_i * z_i)]`).
+pub async fn render_splats_with_depth(
+    splats: Splats,
+    camera: &Camera,
+    img_size: glam::UVec2,
+    background: Vec3,
+    detach_depth_weights: bool,
+) -> SplatOutputDiff {
+    render_splats_with_pass(
+        splats,
+        camera,
+        img_size,
+        background,
+        crate::gaussian_splats::RasterPass::BackwardDepth {
+            detach_depth_weights,
+        },
     )
     .await
 }
@@ -435,5 +467,72 @@ impl<B: Backend + SplatOps + SplatBwdOps, C: CheckpointStrategy> SplatOps for Au
             global_from_compact_gid: output.global_from_compact_gid,
             compact_from_global: output.compact_from_global,
         }
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use crate::kernels::camera_model::CameraModel::Pinhole;
+    use burn::tensor::{Device, s};
+    use glam::Quat;
+
+    #[tokio::test]
+    async fn depth_loss_does_not_touch_opacity() {
+        let device = Device::from(brush_cube::test_helpers::test_device().await).autodiff();
+        let splats = Splats::from_raw(
+            vec![0.0, 0.0, 2.0],
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![-1.0, -1.0, -1.0],
+            vec![0.5, 0.5, 0.5],
+            vec![0.0],
+            SplatRenderMode::Default,
+            &device,
+        );
+        let camera = Camera::new(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            1.0,
+            1.0,
+            glam::vec2(0.5, 0.5),
+            Pinhole,
+        );
+        let out =
+            render_splats_with_depth(splats.clone(), &camera, glam::uvec2(16, 16), Vec3::ZERO, true)
+                .await;
+        assert_eq!(out.img.dims(), [16, 16, 5], "expected 5-channel RGBAD output");
+
+        let pred_alpha = out.img.clone().slice(s![.., .., 3..4]).detach().clamp_min(1e-4);
+        let pred_depth = out.img.slice(s![.., .., 4..5]).div(pred_alpha);
+        let loss = pred_depth.sub_scalar(3.0).abs().mean();
+        let grads = loss.backward();
+
+        let opac_grad = splats
+            .raw_opacities
+            .grad(&grads)
+            .expect("raw_opacities gradient")
+            .into_data_async()
+            .await
+            .expect("readback")
+            .try_into_vec::<f32>()
+            .expect("f32");
+        assert!(
+            opac_grad.iter().all(|g| g.abs() <= 1e-7),
+            "depth loss with detach_depth_weights=true must not touch opacity, got {opac_grad:?}"
+        );
+
+        let transform_grad = splats
+            .transforms
+            .grad(&grads)
+            .expect("transforms gradient")
+            .into_data_async()
+            .await
+            .expect("readback")
+            .try_into_vec::<f32>()
+            .expect("f32");
+        assert!(
+            transform_grad[2].abs() > 1e-4,
+            "depth loss should drive mean-Z gradient, got {transform_grad:?}"
+        );
     }
 }

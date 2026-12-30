@@ -2,6 +2,7 @@ use std::f32::consts::FRAC_1_SQRT_2;
 
 use crate::{
     adam_scaled::{AdamScaled, AdamState},
+    appearance::AppearanceCompensation,
     config::TrainConfig,
     msg::{RefineStats, TrainStepStats},
     multinomial::multinomial_sample,
@@ -11,7 +12,7 @@ use crate::{
 };
 use brush_dataset::scene::SceneBatch;
 use brush_loss::{ImageLossConfig, image_loss};
-use brush_render::bwd::render_splats;
+use brush_render::bwd::{render_splats, render_splats_with_depth};
 use brush_render::gaussian_splats::Splats;
 use brush_render::{AlphaMode, bounding_box::BoundingBox, sh::sh_coeffs_for_degree};
 use burn::{
@@ -87,6 +88,10 @@ pub struct SplatTrainer {
     /// Mip-Splatting 3D filter. Empty disables it. The floor itself lives on
     /// the splats (recomputed at each refine), not here.
     view_cams: Vec<(glam::Vec3, f32)>,
+    /// Number of training views (used to size per-view appearance models).
+    num_views: usize,
+    /// Optional per-view appearance compensation (`PPISP` / `BilateralGrid`).
+    appearance: Option<AppearanceCompensation>,
     #[cfg(not(target_family = "wasm"))]
     lpips: Option<lpips::LpipsModel>,
 }
@@ -195,6 +200,8 @@ impl SplatTrainer {
             max_sh_degree: 0,
             rng: rand::rngs::StdRng::seed_from_u64(seed),
             view_cams: Vec::new(),
+            num_views: 1,
+            appearance: None,
             #[cfg(not(target_family = "wasm"))]
             lpips,
         }
@@ -209,6 +216,12 @@ impl SplatTrainer {
     /// the Mip-Splatting 3D filter (gated on `config.min_scale_factor > 0`).
     pub fn set_view_cams(&mut self, view_cams: Vec<(glam::Vec3, f32)>) {
         self.view_cams = view_cams;
+    }
+
+    /// Supply the number of training views so per-view appearance compensation
+    /// (`--bilateral-grid` / `--ppisp`) allocates one slot per training view.
+    pub fn set_num_views(&mut self, num_views: usize) {
+        self.num_views = num_views.max(1);
     }
 
     pub async fn step(&mut self, batch: SceneBatch, splats: Splats) -> (Splats, TrainStepStats) {
@@ -255,12 +268,32 @@ impl SplatTrainer {
         let lr_scaling =
             self.lr_scaling_fixed.clone() + self.lr_mean_columns.clone() * lr_mean as f32;
 
+        let use_appearance = self.config.bilateral_grid || self.config.ppisp;
+        if use_appearance && self.appearance.is_none() {
+            let num_views = self.num_views.max(batch.view_index + 1);
+            self.appearance = AppearanceCompensation::from_config(&self.config, num_views, &device);
+        }
+
+        let eff_depth_weight = if self.config.depth_loss_weight > 0.0 && batch.depth.is_some() {
+            let decay = self.config.depth_decay.factor(
+                self.step_count.saturating_sub(1),
+                self.config.total_train_iters,
+                self.config.depth_decay_end_factor,
+            );
+            self.config.depth_loss_weight * decay
+        } else {
+            0.0
+        };
+        let use_depth = eff_depth_weight > 0.0;
+
         let (
             mut grads,
             visible,
             opacities,
             num_visible,
             loss_inner,
+            rgb_loss_inner,
+            depth_loss_inner,
             refine_weight,
             max_radius,
             coeffs_grad_sq,
@@ -268,17 +301,46 @@ impl SplatTrainer {
             // The splats already carry their 3D-filter floor (set at refine);
             // the render path folds it in. Optimizer/refine work on raw params.
             let render_input = splats.clone();
-            let diff_out = render_splats(render_input, &camera, img_size, background)
+            let diff_out = if use_depth {
+                render_splats_with_depth(
+                    render_input,
+                    &camera,
+                    img_size,
+                    background,
+                    self.config.detach_depth_weights,
+                )
                 .instrument(trace_span!("Forward"))
-                .await;
+                .await
+            } else {
+                render_splats(render_input, &camera, img_size, background)
+                    .instrument(trace_span!("Forward"))
+                    .await
+            };
 
-            let pred_image = diff_out.img;
+            let (pred_rgba, pred_depth_weighted) = if use_depth {
+                (
+                    diff_out.img.clone().slice(s![.., .., 0..4]),
+                    Some(diff_out.img.slice(s![.., .., 4..5])),
+                )
+            } else {
+                (diff_out.img, None)
+            };
+
+            let (pred_image, appearance_reg) = if let Some(appearance) = &self.appearance {
+                let pred_rgb = pred_rgba.clone().slice(s![.., .., 0..3]);
+                let pred_alpha = pred_rgba.clone().slice(s![.., .., 3..4]);
+                let (adj_rgb, reg_loss) = appearance.apply(pred_rgb, batch.view_index);
+                (Tensor::cat(vec![adj_rgb, pred_alpha], 2), reg_loss)
+            } else {
+                (pred_rgba.clone(), None)
+            };
+
             let refine_weight_holder = diff_out.refine_weight_holder;
             let visible = diff_out.visible;
             let max_radius = diff_out.max_radius;
             let opacities = diff_out.opacities;
 
-            // RGB loss is `(1 - w) * L1 + (-w) * SSIM` per pixel. Bg
+            // RGB loss is `(1 - w) * photometric + (-w) * SSIM` per pixel. Bg
             // compositing always runs in the kernel; for synthesised opaque
             // alpha or zero bg it's a no-op. Mask multiplies the loss-map
             // by `gt.a`; for synthesised opaque alpha that's a no-op too.
@@ -305,12 +367,49 @@ impl SplatTrainer {
                 } else {
                     0.0
                 },
+                rgb_loss_type: self.config.rgb_loss,
+                rgb_loss_param: self.config.rgb_loss_param,
             };
-            // The kernel takes the RGBA image as rendered.
-            // `loss` is only reassigned by the LPIPS path below, which is
-            // compiled out on wasm — so `mut` is unused there.
-            #[cfg_attr(target_family = "wasm", allow(unused_mut))]
+            // The kernel takes the RGBA image as rendered (or appearance-adjusted).
+            #[cfg(not(target_family = "wasm"))]
             let mut loss = image_loss(pred_image.clone(), gt_packed.clone(), cfg);
+            #[cfg(target_family = "wasm")]
+            let mut loss = image_loss(pred_image, gt_packed, cfg);
+            let rgb_loss_inner = loss.clone().inner();
+
+            if let Some(reg_loss) = appearance_reg {
+                loss = loss + reg_loss;
+            }
+
+            // Inverse-depth L1 supervision (PR #497): normalizes accumulated
+            // expected depth by rendered alpha (detached when `detach_depth_weights`
+            // is enabled so depth loss moves positions without hollowing opacity).
+            let mut depth_loss_inner = None;
+            if let (Some(pred_depth_w), Some(gt_depth_data)) = (pred_depth_weighted, batch.depth) {
+                let gt_depth_inner: Tensor<2> =
+                    Tensor::from_data(gt_depth_data, &device.clone().inner());
+                let gt_depth: Tensor<3> = Tensor::from_inner(gt_depth_inner).unsqueeze_dim(2);
+                let pred_alpha = pred_rgba.slice(s![.., .., 3..4]);
+                let denom = if self.config.detach_depth_weights {
+                    pred_alpha.clone().detach().clamp_min(1e-4)
+                } else {
+                    pred_alpha.clone().clamp_min(1e-4)
+                };
+                let pred_depth = pred_depth_w / denom;
+
+                let gt_valid = gt_depth.clone().inner().greater_elem(1e-4);
+                let pred_valid = pred_depth.clone().inner().greater_elem(1e-4);
+                let alpha_valid = pred_alpha.inner().greater_elem(0.5);
+                let valid_f =
+                    Tensor::from_inner(gt_valid.bool_and(pred_valid).bool_and(alpha_valid).float());
+                let valid_count = valid_f.clone().sum().clamp_min(1.0);
+
+                let inv_pred = pred_depth.clamp_min(1e-4).recip();
+                let inv_gt = gt_depth.clamp_min(1e-4).recip();
+                let depth_l1 = (inv_pred - inv_gt).abs().mul(valid_f).sum() / valid_count;
+                depth_loss_inner = Some(depth_l1.clone().inner());
+                loss = loss + depth_l1 * eff_depth_weight;
+            }
 
             // LPIPS still needs an f32 RGB tensor for VGG. Materialising it
             // here costs ~99 MB at 4K, only when LPIPS is enabled.
@@ -347,6 +446,8 @@ impl SplatTrainer {
                 opacities,
                 diff_out.num_visible,
                 loss_inner,
+                rgb_loss_inner,
+                depth_loss_inner,
                 refine_weight,
                 max_radius,
                 coeffs_grad_sq,
@@ -411,6 +512,11 @@ impl SplatTrainer {
                     None,
                 )
             });
+            if let Some(appearance) = &mut self.appearance {
+                trace_span!("Appearance step").in_scope(|| {
+                    appearance.step(&mut grads);
+                });
+            }
             splats
         });
 
@@ -457,6 +563,8 @@ impl SplatTrainer {
             lr_coeffs: self.config.lr_coeffs_dc,
             lr_opac: self.config.lr_opac,
             loss: loss_inner,
+            rgb_loss: rgb_loss_inner,
+            depth_loss: depth_loss_inner,
         };
 
         (splats, stats)

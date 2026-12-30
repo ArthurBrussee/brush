@@ -1,4 +1,7 @@
-use super::{DatasetLoadResult, FormatError, find_mask_path, opengl_c2w_to_pose};
+use super::{
+    DatasetLoadResult, FormatError, build_depth_summary, find_depth_path, find_mask_path,
+    has_depth_directory, load_depth_scale_map, lookup_depth_scale, opengl_c2w_to_pose,
+};
 use crate::{
     Dataset,
     config::LoadDatasetConfig,
@@ -144,6 +147,7 @@ async fn read_transforms_file(
     load_args: &LoadDatasetConfig,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<SceneView>, FormatError> {
+    let depth_scale_map = load_depth_scale_map(&vfs).await;
     let mut results = vec![];
     for frame in scene
         .frames
@@ -184,7 +188,11 @@ async fn read_transforms_file(
             ));
             continue;
         }
-        let mask_path = find_mask_path(&vfs, &path).map(|p| p.to_path_buf());
+        let mask_path = find_mask_path(&vfs, &path).map(Path::to_path_buf);
+        let depth_path = find_depth_path(&vfs, &path).map(Path::to_path_buf);
+        let depth_entry = lookup_depth_scale(&depth_scale_map, depth_path.as_deref(), &path);
+        let (depth_scale, depth_offset, explicit_scale) =
+            depth_entry.map_or((1.0, 0.0, false), |e| (e.scale, e.offset, true));
         let image = LoadImage::new(
             vfs.clone(),
             path,
@@ -192,7 +200,8 @@ async fn read_transforms_file(
             load_args.max_resolution,
             load_args.alpha_mode,
             load_args.invert_masks,
-        );
+        )
+        .with_depth_affine(depth_path, depth_scale, depth_offset, explicit_scale);
 
         let w = frame.w.or(scene.w);
         let h = frame.h.or(scene.h);
@@ -362,6 +371,9 @@ async fn read_dataset_inner(
         eval_views.extend(val_views);
     }
 
+    let all_views: Vec<_> = train_views.iter().chain(eval_views.iter()).cloned().collect();
+    let depth_summary = build_depth_summary(&all_views, has_depth_directory(&vfs), false, None);
+
     let dataset = Dataset::from_views(train_views, eval_views);
 
     let load_args = load_args.clone();
@@ -385,6 +397,7 @@ async fn read_dataset_inner(
         init_splat,
         dataset,
         warnings,
+        depth_summary,
     })
 }
 

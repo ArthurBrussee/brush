@@ -6,8 +6,8 @@
 //! matching is covered by the integration training tests in `brush-bench-test`.
 
 use brush_loss::{
-    ImageLossConfig, TILE_SIZE, image_loss, image_loss_eval, image_loss_partials, psnr,
-    psnr_from_mse,
+    ImageLossConfig, RgbLossType, TILE_SIZE, image_loss, image_loss_eval, image_loss_partials,
+    psnr, psnr_from_mse,
 };
 use burn::tensor::{Device, Int, Tensor, TensorData};
 use wasm_bindgen_test::wasm_bindgen_test;
@@ -60,6 +60,8 @@ fn ssim_only_cfg() -> ImageLossConfig {
         composite_bg: None,
         mask: false,
         alpha_weight: 0.0,
+        rgb_loss_type: RgbLossType::L1,
+        rgb_loss_param: 0.01,
     }
 }
 
@@ -119,6 +121,8 @@ async fn image_loss_backward_runs() {
             composite_bg: None,
             mask: false,
             alpha_weight: 0.0,
+            rgb_loss_type: RgbLossType::L1,
+            rgb_loss_param: 0.01,
         },
     );
     let grads = loss.backward();
@@ -154,6 +158,8 @@ async fn alpha_match_via_4ch_pred() {
         composite_bg: None,
         mask: false,
         alpha_weight: 1.0,
+        rgb_loss_type: RgbLossType::L1,
+        rgb_loss_param: 0.01,
     };
     let map = image_loss_eval(pred.clone(), gt.clone(), cfg);
     assert_eq!(map.dims(), [h, w, 4]);
@@ -204,6 +210,8 @@ async fn partials_match_map_sums() {
         composite_bg: None,
         mask: false,
         alpha_weight: 1.0,
+        rgb_loss_type: RgbLossType::L1,
+        rgb_loss_param: 0.01,
     };
     let map = image_loss_eval(pred.clone(), gt.clone(), cfg);
     let map_sums = to_vec(map.sum_dims(&[0, 1]).reshape([4])).await;
@@ -248,6 +256,8 @@ async fn partials_gradient_matches_finite_difference() {
         composite_bg: None,
         mask: false,
         alpha_weight: 1.0,
+        rgb_loss_type: RgbLossType::L1,
+        rgb_loss_param: 0.01,
     };
     let tiles = w.div_ceil(TILE_SIZE) * h.div_ceil(TILE_SIZE);
 
@@ -297,4 +307,70 @@ async fn partials_gradient_matches_finite_difference() {
         "loss gradient mismatches:\n  {}",
         failed.join("\n  ")
     );
+}
+
+#[wasm_bindgen_test(unsupported = tokio::test)]
+async fn robust_rgb_loss_gradients_match_finite_difference() {
+    let device =
+        burn::tensor::Device::from(brush_cube::test_helpers::test_device().await).autodiff();
+    let (h, w) = (16, 16);
+    let bytes_a = make_pattern(h, w, 5, 3);
+    let bytes_b = make_pattern(h, w, 11, 7);
+    let rgb: Vec<f32> = bytes_a
+        .chunks_exact(4)
+        .flat_map(|p| [p[0], p[1], p[2]].map(|b| b as f32 / 255.0))
+        .collect();
+    let gt = gt_packed_from_bytes(&bytes_b, h, w, &device);
+
+    for (loss_type, param) in [
+        (RgbLossType::Charbonnier, 0.05_f32),
+        (RgbLossType::Huber, 0.1_f32),
+    ] {
+        let cfg = ImageLossConfig {
+            l1_weight: 1.0,
+            ssim_weight: 0.0,
+            composite_bg: None,
+            mask: false,
+            alpha_weight: 0.0,
+            rgb_loss_type: loss_type,
+            rgb_loss_param: param,
+        };
+        let pred = Tensor::<1>::from_floats(rgb.as_slice(), &device)
+            .reshape([h, w, 3])
+            .require_grad();
+        let loss = image_loss(pred.clone(), gt.clone(), cfg);
+        let grads = loss.backward();
+        let grad = to_vec(pred.grad(&grads).expect("grad")).await;
+
+        let eps = 2e-3_f32;
+        for (y, x, c) in [(2, 3, 0), (8, 9, 1), (14, 15, 2)] {
+            let idx = (y * w + x) * 3 + c;
+            let mut plus = rgb.clone();
+            plus[idx] += eps;
+            let mut minus = rgb.clone();
+            minus[idx] -= eps;
+            let lp = image_loss(
+                Tensor::<1>::from_floats(plus.as_slice(), &device).reshape([h, w, 3]),
+                gt.clone(),
+                cfg,
+            )
+            .into_scalar_async::<f32>()
+            .await
+            .expect("readback");
+            let lm = image_loss(
+                Tensor::<1>::from_floats(minus.as_slice(), &device).reshape([h, w, 3]),
+                gt.clone(),
+                cfg,
+            )
+            .into_scalar_async::<f32>()
+            .await
+            .expect("readback");
+            let numerical = (lp - lm) / (2.0 * eps);
+            let analytical = grad[idx];
+            assert!(
+                (numerical - analytical).abs() < 2e-3,
+                "{loss_type:?} grad mismatch at ({y},{x},{c}): num={numerical} vs ana={analytical}"
+            );
+        }
+    }
 }

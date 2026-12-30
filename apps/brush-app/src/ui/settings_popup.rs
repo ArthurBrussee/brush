@@ -1,7 +1,7 @@
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
-use brush_process::config::TrainStreamConfig;
+use brush_process::config::{DepthDecay, RgbLossType, TrainStreamConfig};
 use brush_render::AlphaMode;
 use brush_render::gaussian_splats::SplatRenderMode;
 use egui::{Align2, Slider, Ui};
@@ -199,6 +199,29 @@ fn draw_training(ui: &mut Ui, args: &mut TrainStreamConfig, enabled: bool) {
             false,
             enabled,
         );
+        ui.label("RGB photometric loss");
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut tc.rgb_loss, RgbLossType::L1, "L1");
+                ui.selectable_value(&mut tc.rgb_loss, RgbLossType::Charbonnier, "Charbonnier");
+                ui.selectable_value(&mut tc.rgb_loss, RgbLossType::Huber, "Huber");
+            });
+        });
+        if tc.rgb_loss != RgbLossType::L1 {
+            let param_label = match tc.rgb_loss {
+                RgbLossType::Charbonnier => "Charbonnier eps",
+                RgbLossType::Huber => "Huber delta",
+                RgbLossType::L1 => "",
+            };
+            slider(
+                ui,
+                &mut tc.rgb_loss_param,
+                0.001..=0.25,
+                param_label,
+                true,
+                enabled,
+            );
+        }
         slider(
             ui,
             &mut tc.opac_decay,
@@ -215,6 +238,83 @@ fn draw_training(ui: &mut Ui, args: &mut TrainStreamConfig, enabled: bool) {
             false,
             enabled,
         );
+    });
+
+    ui.collapsing("Depth", |ui| {
+        let tc = &mut args.train_config;
+        slider(
+            ui,
+            &mut tc.depth_loss_weight,
+            0.0..=0.5,
+            "Depth loss weight (0 disables)",
+            false,
+            enabled,
+        );
+        if tc.depth_loss_weight > 0.0 {
+            ui.label("Depth decay schedule");
+            ui.add_enabled_ui(enabled, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut tc.depth_decay, DepthDecay::None, "None");
+                    ui.selectable_value(&mut tc.depth_decay, DepthDecay::Linear, "Linear");
+                    ui.selectable_value(&mut tc.depth_decay, DepthDecay::Cosine, "Cosine");
+                });
+            });
+            if tc.depth_decay != DepthDecay::None {
+                slider(
+                    ui,
+                    &mut tc.depth_decay_end_factor,
+                    0.0..=1.0,
+                    "Depth decay end factor",
+                    false,
+                    enabled,
+                );
+            }
+            ui.add_enabled(
+                enabled,
+                egui::Checkbox::new(&mut tc.detach_depth_weights, "Detach opacity gradients"),
+            );
+        }
+    });
+
+    ui.collapsing("Appearance", |ui| {
+        let tc = &mut args.train_config;
+        ui.add_enabled(
+            enabled,
+            egui::Checkbox::new(&mut tc.bilateral_grid, "Bilateral grid"),
+        );
+        if tc.bilateral_grid {
+            slider(
+                ui,
+                &mut tc.bilateral_grid_lr,
+                1e-4..=1e-2,
+                "Bilateral grid LR",
+                true,
+                enabled,
+            );
+            slider(
+                ui,
+                &mut tc.bilateral_grid_tv_weight,
+                0.0..=50.0,
+                "Bilateral grid TV weight",
+                false,
+                enabled,
+            );
+        }
+        ui.add_enabled(
+            enabled,
+            egui::Checkbox::new(&mut tc.ppisp, "PPISP (exposure / vignette / color / CRF)"),
+        );
+        if tc.ppisp {
+            slider(ui, &mut tc.ppisp_lr, 1e-4..=1e-2, "PPISP LR", true, enabled);
+            slider(
+                ui,
+                &mut tc.ppisp_reg_weight,
+                1e-4..=0.2,
+                "PPISP reg weight",
+                true,
+                enabled,
+            );
+        }
     });
 
     ui.collapsing("Background", |ui| {

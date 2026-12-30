@@ -1,5 +1,5 @@
 use brush_dataset::scene::view_to_packed_data;
-use brush_loss::{ImageLossConfig, image_loss};
+use brush_loss::{ImageLossConfig, RgbLossType, image_loss};
 use brush_render::bwd::render_splats;
 use brush_render::gaussian_splats::Splats;
 use burn::{
@@ -105,6 +105,8 @@ pub async fn compute_pup_scores(
             composite_bg: None,
             mask: false,
             alpha_weight: 0.0,
+            rgb_loss_type: RgbLossType::L1,
+            rgb_loss_param: 0.01,
         };
         // Mean L1 over the RGB channels of the RGBA render.
         let loss = image_loss(diff_out.img, gt_packed, l1_cfg);

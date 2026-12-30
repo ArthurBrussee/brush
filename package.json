@@ -9,7 +9,8 @@
     "dev:lib": "npm run dev --workspace apps/brush-js/web",
     "build": "npm run build:app",
     "build:app": "npm run build --workspace apps/brush-app/web",
-    "build:lib": "npm run build --workspace apps/brush-js/web"
+    "build:lib": "npm run build --workspace apps/brush-js/web",
+    "lint": "npm run lint --workspace apps/brush-app/web"
   },
   "workspaces": [
     "apps/brush-app/web",

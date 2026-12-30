@@ -57,6 +57,7 @@ impl SplatOps for CubeBackend {
         );
         let bwd_info = pass.bwd_info();
         let smooth_cutoff = pass.smooth_cutoff();
+        let render_depth = pass.render_depth();
 
         let transforms = into_contiguous(transforms);
         let sh_coeffs = into_contiguous(sh_coeffs);
@@ -277,7 +278,13 @@ impl SplatOps for CubeBackend {
                 tile_offsets.clone().into_tensor_arg(),
             );
         });
-        let out_dim = if bwd_info { 4 } else { 1 };
+        let out_dim = if !bwd_info {
+            1
+        } else if render_depth {
+            5
+        } else {
+            4
+        };
         let out_img = create_tensor(
             [img_size.y as usize, img_size.x as usize, out_dim],
             &device,
@@ -329,6 +336,7 @@ impl SplatOps for CubeBackend {
                 project_uniforms.tile_bounds[0],
                 bwd_info,
                 smooth_cutoff,
+                render_depth,
             );
         });
         RenderOutput {

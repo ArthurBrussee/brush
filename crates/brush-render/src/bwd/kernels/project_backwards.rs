@@ -122,7 +122,7 @@ fn write_zero_row(
 /// gather through `compact_from_global`, visible splat `compact_gid` owns row
 /// `compact_gid + 1`. Every row is written, so the buffers need no fill.
 #[cube(launch)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub fn project_backwards_kernel(
     transforms: &Tensor<f32>,
     sh_coeffs: &Tensor<f32>,
@@ -137,6 +137,7 @@ pub fn project_backwards_kernel(
     u: ProjectUniforms,
     #[comptime] mip_splatting: bool,
     #[comptime] has_min_scale: bool,
+    #[comptime] render_depth: bool,
     #[comptime] sh_degree: u32,
     #[comptime] camera_model: CameraModel,
 ) {
@@ -160,7 +161,8 @@ pub fn project_backwards_kernel(
 
     // Read upstream rasterize grads first. rasterize_bwd only writes for
     // splats that contributed to a pixel; the rest write their zero row.
-    let rg_base = (compact_gid * 10u32) as usize;
+    let rg_stride = comptime![if render_depth { 11u32 } else { 10u32 }];
+    let rg_base = (compact_gid * rg_stride) as usize;
     let v_mean2d_x = v_rasterize_grads[rg_base];
     let v_mean2d_y = v_rasterize_grads[rg_base + 1];
     let v_conics_x = v_rasterize_grads[rg_base + 2];
@@ -171,6 +173,10 @@ pub fn project_backwards_kernel(
     let v_color_b = v_rasterize_grads[rg_base + 7];
     let v_alpha_in = v_rasterize_grads[rg_base + 8];
     let v_refine_in = v_rasterize_grads[rg_base + 9];
+    let mut v_depth_in = 0.0f32;
+    if comptime![render_depth] {
+        v_depth_in = v_rasterize_grads[rg_base + 10];
+    }
 
     let any_grad = v_mean2d_x != 0.0f32
         || v_mean2d_y != 0.0f32
@@ -181,7 +187,8 @@ pub fn project_backwards_kernel(
         || v_color_g != 0.0f32
         || v_color_b != 0.0f32
         || v_alpha_in != 0.0f32
-        || v_refine_in != 0.0f32;
+        || v_refine_in != 0.0f32
+        || v_depth_in != 0.0f32;
 
     if !any_grad {
         write_zero_row(
@@ -262,7 +269,7 @@ pub fn project_backwards_kernel(
         u.pinhole_params,
         camera_model,
     );
-    let v_mean_c = calculate_projection_vjp(
+    let mut v_mean_c = calculate_projection_vjp(
         cam_jac,
         mean_c,
         cov_c,
@@ -271,6 +278,9 @@ pub fn project_backwards_kernel(
         Vec2::new(v_mean2d_x, v_mean2d_y),
         camera_model,
     );
+    if comptime![render_depth] {
+        v_mean_c = v_mean_c.add(Vec3A::new(0.0f32, 0.0f32, v_depth_in));
+    }
 
     // v_covar_c = J^T * v_cov2d * J (2x2 sym → 3x3 sym).
     let vcc = cam_jac.transpose_congruence_sym2(v_cov2d);

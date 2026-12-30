@@ -1,6 +1,7 @@
 use super::{
-    DatasetLoadResult, FormatError, find_image_by_name, find_mask_path, opengl_c2w_to_pose,
-    split_eval_every,
+    DatasetLoadResult, FormatError, build_depth_summary, find_depth_path, find_image_by_name,
+    find_mask_path, has_depth_directory, load_depth_scale_map, lookup_depth_scale,
+    opengl_c2w_to_pose, split_eval_every,
 };
 use crate::{
     Dataset,
@@ -96,6 +97,7 @@ async fn read_dataset_inner(
         .and_then(parse_header)
         .ok_or_else(|| FormatError::InvalidFormat("RealityCapture csv has no header".to_owned()))?;
 
+    let depth_scale_map = load_depth_scale_map(&vfs).await;
     let mut views = Vec::new();
     let mut warnings = Vec::new();
     let mut warned_brown4 = false;
@@ -128,6 +130,10 @@ async fn read_dataset_inner(
         };
 
         let mask_path = find_mask_path(&vfs, &image_path).map(Path::to_path_buf);
+        let depth_path = find_depth_path(&vfs, &image_path).map(Path::to_path_buf);
+        let depth_entry = lookup_depth_scale(&depth_scale_map, depth_path.as_deref(), &image_path);
+        let (depth_scale, depth_offset, explicit_scale) =
+            depth_entry.map_or((1.0, 0.0, false), |e| (e.scale, e.offset, true));
         let image = LoadImage::new(
             vfs.clone(),
             image_path,
@@ -135,7 +141,8 @@ async fn read_dataset_inner(
             load_args.max_resolution,
             load_args.alpha_mode,
             load_args.invert_masks,
-        );
+        )
+        .with_depth_affine(depth_path, depth_scale, depth_offset, explicit_scale);
 
         // The csv carries no image dimensions; intrinsics are resolution
         // independent once expressed as fov + normalized center, so a
@@ -153,12 +160,14 @@ async fn read_dataset_inner(
         views.push(SceneView { camera, image });
     }
 
+    let depth_summary = build_depth_summary(&views, has_depth_directory(&vfs), false, None);
     let (train_views, eval_views) = split_eval_every(views, load_args.eval_split_every);
 
     Ok(DatasetLoadResult {
         init_splat: None,
         dataset: Dataset::from_views(train_views, eval_views),
         warnings,
+        depth_summary,
     })
 }
 

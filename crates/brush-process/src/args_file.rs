@@ -74,8 +74,11 @@ pub fn config_to_args(config: &TrainStreamConfig) -> Vec<String> {
             let arg_name = format!("--{key}");
             match value {
                 Value::Bool(b) => {
-                    // For booleans, only output flag if true (and different from default)
-                    if b {
+                    // Flags defaulting to `true` use `ArgAction::Set` and require an explicit
+                    // boolean value (`--flag false`); flags defaulting to `false` are switch flags.
+                    if default_map.get(&key) == Some(&Value::Bool(true)) {
+                        args.push(format!("{arg_name} {b}"));
+                    } else if b {
                         args.push(arg_name);
                     }
                 }
@@ -192,5 +195,53 @@ mod tests {
         assert_eq!(parsed.model_config.sh_degree, 2);
         assert_eq!(parsed.load_config.max_frames, Some(10));
         assert_eq!(parsed.process_config.seed, 123);
+    }
+
+    #[wasm_bindgen_test(unsupported = test)]
+    fn test_phase_1_2_config_round_trip() {
+        use crate::config::{DepthDecay, RgbLossType};
+
+        let mut original = TrainStreamConfig::default();
+        original.train_config.rgb_loss = RgbLossType::Huber;
+        original.train_config.rgb_loss_param = 0.05;
+        original.train_config.depth_loss_weight = 0.05;
+        original.train_config.depth_decay = DepthDecay::Cosine;
+        original.train_config.depth_decay_end_factor = 0.2;
+        original.train_config.detach_depth_weights = false;
+        original.train_config.bilateral_grid = true;
+        original.train_config.ppisp = true;
+
+        let merged = merge_configs(&original, &TrainStreamConfig::default());
+        assert_eq!(
+            merged.train_config.rgb_loss,
+            RgbLossType::Huber,
+            "rgb_loss should round-trip"
+        );
+        assert!(
+            (merged.train_config.rgb_loss_param - 0.05).abs() < 1e-6,
+            "rgb_loss_param should round-trip"
+        );
+        assert!(
+            (merged.train_config.depth_loss_weight - 0.05).abs() < 1e-6,
+            "depth_loss_weight should round-trip"
+        );
+        assert_eq!(
+            merged.train_config.depth_decay,
+            DepthDecay::Cosine,
+            "depth_decay should round-trip"
+        );
+        assert!(
+            (merged.train_config.depth_decay_end_factor - 0.2).abs() < 1e-6,
+            "depth_decay_end_factor should round-trip"
+        );
+        assert!(
+            !merged.train_config.detach_depth_weights,
+            "detach_depth_weights=false should round-trip"
+        );
+        assert!(
+            merged.train_config.bilateral_grid,
+            "bilateral_grid should round-trip"
+        );
+        assert!(merged.train_config.ppisp, "ppisp should round-trip");
     }
 }

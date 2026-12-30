@@ -10,7 +10,9 @@ brush-cube.path = "../brush-cube"
 
 burn = { workspace = true, features = ["autodiff"] }
 burn-cubecl.workspace = true
+clap.workspace = true
 glam.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
 brush-cube = { path = "../brush-cube" }

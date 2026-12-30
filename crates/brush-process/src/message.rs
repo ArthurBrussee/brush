@@ -28,6 +28,31 @@ pub enum TrainMessage {
         cur_splat_count: u32,
         iter: u32,
     },
+    /// Depth map discovery & calibration summary emitted after dataset loading.
+    #[allow(unused)]
+    DepthSummary {
+        matched: usize,
+        total_views: usize,
+        calibrated: bool,
+        scale: f32,
+    },
+    /// Structured training progress snapshot (emitted when `--json-progress` is enabled).
+    #[allow(unused)]
+    Progress {
+        iter: u32,
+        total_iters: u32,
+        splats: usize,
+        loss: f32,
+        rgb_loss: f32,
+        depth_loss: f32,
+        elapsed: web_time::Duration,
+    },
+    /// A `.ply` checkpoint or final export was written to disk.
+    #[allow(unused)]
+    Exported {
+        iter: u32,
+        path: PathBuf,
+    },
     /// Eval was run successfully with these results.
     #[allow(unused)]
     EvalResult {

@@ -20,6 +20,7 @@ use crate::bwd::kernels;
 use crate::shaders::helpers::ProjectUniforms;
 
 impl SplatBwdOps for CubeBackend {
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     fn rasterize_bwd(
         out_img: FloatTensor<Self>,
         projected_splats: FloatTensor<Self>,
@@ -29,6 +30,8 @@ impl SplatBwdOps for CubeBackend {
         img_size: glam::UVec2,
         v_output: FloatTensor<Self>,
         smooth_cutoff: bool,
+        render_depth: bool,
+        detach_depth_weights: bool,
     ) -> FloatTensor<Self> {
         let _span = tracing::trace_span!("rasterize_bwd").entered();
 
@@ -37,8 +40,9 @@ impl SplatBwdOps for CubeBackend {
         let num_visible = projected_splats.shape()[0];
         let client = projected_splats.client.clone();
 
-        // Sparse [num_visible, 10] indexed by compact_gid.
-        let v_combined = Self::float_zeros([num_visible, 10].into(), &device, FloatDType::F32);
+        // Sparse [num_visible, 10 or 11] indexed by compact_gid.
+        let cols = if render_depth { 11 } else { 10 };
+        let v_combined = Self::float_zeros([num_visible, cols].into(), &device, FloatDType::F32);
 
         let tile_bounds = uvec2(
             img_size.x.div_ceil(crate::shaders::helpers::TILE_WIDTH),
@@ -78,6 +82,8 @@ impl SplatBwdOps for CubeBackend {
                     v_combined.clone().into_tensor_arg(),
                     uniforms,
                     smooth_cutoff,
+                    render_depth,
+                    detach_depth_weights,
                 );
             } else {
                 rasterize_backwards_kernel::launch::<CasAtomicAdd>(
@@ -92,6 +98,8 @@ impl SplatBwdOps for CubeBackend {
                     v_combined.clone().into_tensor_arg(),
                     uniforms,
                     smooth_cutoff,
+                    render_depth,
+                    detach_depth_weights,
                 );
             }
         });
@@ -110,6 +118,7 @@ impl SplatBwdOps for CubeBackend {
         project_uniforms: ProjectUniforms,
         render_mode: SplatRenderMode,
         v_combined: FloatTensor<Self>,
+        render_depth: bool,
     ) -> SplatGrads<Self> {
         let _span = tracing::trace_span!("project_bwd").entered();
 
@@ -155,6 +164,7 @@ impl SplatBwdOps for CubeBackend {
                 uniforms,
                 mip_splat,
                 has_min_scale,
+                render_depth,
                 project_uniforms.sh_degree,
                 project_uniforms.camera_model,
             );

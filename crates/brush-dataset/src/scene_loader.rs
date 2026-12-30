@@ -65,6 +65,15 @@ pub struct SceneLoader {
 
 impl SceneLoader {
     pub fn new(scene: &Scene, seed: u64, config: &LoadDatasetConfig) -> Self {
+        Self::new_with_depth(scene, seed, config, false)
+    }
+
+    pub fn new_with_depth(
+        scene: &Scene,
+        seed: u64,
+        config: &LoadDatasetConfig,
+        load_depth: bool,
+    ) -> Self {
         // Prefetch buffer: at most 4 batches ahead of the trainer.
         // Two tasks per actor share this buffer so one task's I/O can
         // overlap with the other's decode + GPU upload.
@@ -97,7 +106,7 @@ impl SceneLoader {
                     let task_seed = seed.wrapping_add(task_idx);
                     task_idx += 1;
                     actor
-                        .run(move || run_loader(views, cache, tx, task_seed))
+                        .run(move || run_loader(views, cache, tx, task_seed, load_depth))
                         .detach();
                 }
                 actor
@@ -123,6 +132,7 @@ async fn run_loader(
     cache: Arc<Mutex<BatchCache>>,
     tx: mpsc::Sender<SceneBatch>,
     seed: u64,
+    load_depth: bool,
 ) {
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let mut shuffled: Vec<usize> = Vec::new();
@@ -148,8 +158,35 @@ async fn run_loader(
                 .await
                 .expect("Scene loader failed to load an image");
             let (img_packed, has_alpha) = view_to_packed_data(raw, view.image.alpha_mode());
+            let [h, w] = [img_packed.shape()[0], img_packed.shape()[1]];
+            let depth = if load_depth && view.image.has_depth() {
+                match view.image.load_depth(w as u32, h as u32).await {
+                    Ok(Some(mut depth_vals)) => {
+                        if has_alpha
+                            && view.image.alpha_mode() == brush_render::AlphaMode::Masked
+                            && let Ok(packed_slice) = img_packed.as_slice::<i32>()
+                        {
+                            for (d, &px) in depth_vals.iter_mut().zip(packed_slice) {
+                                if ((px as u32) >> 24) == 0 {
+                                    *d = 0.0;
+                                }
+                            }
+                        }
+                        Some(TensorData::new(depth_vals, [h, w]))
+                    }
+                    Ok(None) => None,
+                    Err(e) => {
+                        log::warn!("Failed to load depth map for {:?}: {e}", view.image.path());
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let mut batch = SceneBatch {
                 img_packed,
+                depth,
+                view_index: index,
                 has_alpha,
                 alpha_mode: view.image.alpha_mode(),
                 camera: view.camera,
@@ -160,6 +197,7 @@ async fn run_loader(
                 // Share the pixels before caching: this hand-off and every
                 // later hit then costs a refcount instead of a full copy.
                 batch.img_packed = share_packed(batch.img_packed);
+                batch.depth = batch.depth.map(share_packed);
                 cache.insert(index, Arc::new(batch.clone()));
             }
             batch

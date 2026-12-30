@@ -36,6 +36,11 @@ pub enum RasterPass {
     /// makes the analytical backward agree with finite-diff at the cutoff,
     /// at the cost of a sub-1/255 forward shift on edge pixels.
     BackwardSmoothCutoff,
+    /// Forward + backward bookkeeping with an extra 5th output channel
+    /// containing alpha-blended expected depth (`sum_i T_i alpha_i z_i`).
+    /// When `detach_depth_weights` is true, depth gradients only flow into
+    /// splat 3D positions (camera Z) and do not touch opacity/conic/xy.
+    BackwardDepth { detach_depth_weights: bool },
 }
 
 impl RasterPass {
@@ -44,6 +49,17 @@ impl RasterPass {
     }
     pub const fn smooth_cutoff(self) -> bool {
         matches!(self, Self::BackwardSmoothCutoff)
+    }
+    pub const fn render_depth(self) -> bool {
+        matches!(self, Self::BackwardDepth { .. })
+    }
+    pub const fn detach_depth_weights(self) -> bool {
+        match self {
+            Self::BackwardDepth {
+                detach_depth_weights,
+            } => detach_depth_weights,
+            Self::Forward | Self::Backward | Self::BackwardSmoothCutoff => false,
+        }
     }
 }
 

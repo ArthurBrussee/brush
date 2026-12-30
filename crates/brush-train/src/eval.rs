@@ -3,7 +3,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use brush_dataset::scene::view_to_packed_data;
-use brush_loss::{ImageLossConfig, image_loss_eval, psnr_from_mse};
+use brush_loss::{ImageLossConfig, RgbLossType, image_loss_eval, psnr_from_mse};
 use brush_render::camera::Camera;
 use brush_render::gaussian_splats::Splats;
 use brush_render::{AlphaMode, RenderAux, TextureMode, render_splats};
@@ -45,6 +45,8 @@ pub async fn eval_stats(
         composite_bg: None,
         mask: false,
         alpha_weight: 0.0,
+        rgb_loss_type: RgbLossType::L1,
+        rgb_loss_param: 0.01,
     };
     // MSE = mean(L1^2) since |a - b|^2 == (a - b)^2.
     let mse = image_loss_eval(render_rgb.clone(), gt_packed.clone(), cfg(1.0, 0.0))

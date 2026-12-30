@@ -243,9 +243,11 @@ mod kernels {
         bg_r: f32,
         bg_g: f32,
         bg_b: f32,
+        rgb_loss_param: f32,
         #[comptime] composite: bool,
         #[comptime] mask: bool,
         #[comptime] reduce: bool,
+        #[comptime] rgb_loss_mode: u32,
     ) {
         let c = CUBE_POS_Z;
         let tile_y0 = CUBE_POS_Y * BLOCK_Y;
@@ -416,8 +418,24 @@ mod kernels {
             let centre = ((UNIT_POS_Y + HALO) * SHARED_X + (UNIT_POS_X + HALO)) as usize;
             let p1 = s_tile[centre * 2];
             let p2 = s_tile[centre * 2 + 1];
-            let l1 = F::abs(p1 - p2);
-            let mut loss_v = F::cast_from(l1_weight) * l1 + F::cast_from(ssim_weight) * val;
+            let diff = p1 - p2;
+            let photometric = if comptime![rgb_loss_mode == 1u32] {
+                let eps = F::cast_from(rgb_loss_param);
+                F::sqrt(diff * diff + eps * eps) - eps
+            } else if comptime![rgb_loss_mode == 2u32] {
+                let delta = F::cast_from(rgb_loss_param);
+                let abs_d = F::abs(diff);
+                let half = F::cast_from(0.5_f32);
+                select(
+                    abs_d <= delta,
+                    half * diff * diff / delta,
+                    abs_d - half * delta,
+                )
+            } else {
+                F::abs(diff)
+            };
+            let mut loss_v =
+                F::cast_from(l1_weight) * photometric + F::cast_from(ssim_weight) * val;
             if mask {
                 let (_, gt_a) = read_gt::<F>(gt_packed, c, pix_y, pix_x, false, w);
                 loss_v = loss_v * gt_a;
@@ -462,9 +480,11 @@ mod kernels {
         bg_r: f32,
         bg_g: f32,
         bg_b: f32,
+        rgb_loss_param: f32,
         #[comptime] composite: bool,
         #[comptime] mask: bool,
         #[comptime] alpha_match: bool,
+        #[comptime] rgb_loss_mode: u32,
     ) {
         let c = CUBE_POS_Z;
         let tile_y0 = CUBE_POS_Y * BLOCK_Y_BWD;
@@ -744,13 +764,25 @@ mod kernels {
             };
             let ssim_grad = s0 + (F::cast_from(2.0_f32) * p1) * s1 + gt_eff * s2;
             let diff = p1 - gt_eff;
-            let zero = F::cast_from(0.0_f32);
-            let l1_sign = if diff > zero {
-                F::cast_from(1.0_f32)
-            } else if diff < zero {
-                F::cast_from(-1.0_f32)
+            let photometric_grad = if comptime![rgb_loss_mode == 1u32] {
+                let eps = F::cast_from(rgb_loss_param);
+                diff / F::sqrt(diff * diff + eps * eps)
+            } else if comptime![rgb_loss_mode == 2u32] {
+                let delta = F::cast_from(rgb_loss_param);
+                clamp(
+                    diff / delta,
+                    F::cast_from(-1.0_f32),
+                    F::cast_from(1.0_f32),
+                )
             } else {
-                zero
+                let zero = F::cast_from(0.0_f32);
+                if diff > zero {
+                    F::cast_from(1.0_f32)
+                } else if diff < zero {
+                    F::cast_from(-1.0_f32)
+                } else {
+                    zero
+                }
             };
             let mut chain_centre = chain_at::<F>(
                 dl_dpartials,
@@ -765,7 +797,7 @@ mod kernels {
                 chain_centre = chain_centre * gt_a;
             }
             dl_dpred[pix_idx] = F::cast_from(ssim_weight) * ssim_grad
-                + F::cast_from(l1_weight) * l1_sign * chain_centre;
+                + F::cast_from(l1_weight) * photometric_grad * chain_centre;
         }
     }
 
@@ -805,6 +837,41 @@ mod kernels {
     }
 }
 
+/// Per-pixel photometric loss function paired with SSIM.
+///
+/// - `L1`: standard `|pred - gt|`.
+/// - `Charbonnier`: smooth L1 `sqrt((pred - gt)^2 + eps^2) - eps`.
+/// - `Huber`: quadratic within `delta` (`0.5 * d^2 / delta`), linear beyond
+///   (`|d| - 0.5 * delta`), robust against bright dust and transient glare.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    PartialEq,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum RgbLossType {
+    #[default]
+    L1,
+    Charbonnier,
+    Huber,
+}
+
+impl RgbLossType {
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::L1 => 0,
+            Self::Charbonnier => 1,
+            Self::Huber => 2,
+        }
+    }
+}
+
 /// Image-loss configuration.
 ///
 /// `composite_bg = Some(bg)` folds `gt + (1 - gt.a) * bg` into the kernel
@@ -823,6 +890,10 @@ pub struct ImageLossConfig {
     /// channel is then ignored and gets a zero gradient. The eval map's alpha
     /// channel holds the unweighted per-pixel term.
     pub alpha_weight: f32,
+    /// Per-pixel photometric loss variant (L1, Charbonnier, or Huber).
+    pub rgb_loss_type: RgbLossType,
+    /// Smoothing / transition parameter (`eps` for Charbonnier, `delta` for Huber).
+    pub rgb_loss_param: f32,
 }
 
 /// Side of the square tiles the loss kernel reduces; partial sums come back
@@ -986,9 +1057,11 @@ fn launch_image_forward(
         bg.x,
         bg.y,
         bg.z,
+        cfg.rgb_loss_param.max(1e-6),
         composite,
         cfg.mask,
         reduce,
+        cfg.rgb_loss_type.as_u32(),
     );
     if reduce { partials } else { map }
 }
@@ -1045,9 +1118,11 @@ fn launch_image_backward(
         bg.x,
         bg.y,
         bg.z,
+        cfg.rgb_loss_param.max(1e-6),
         composite,
         cfg.mask,
         alpha_match,
+        cfg.rgb_loss_type.as_u32(),
     );
     dl_dpred
 }

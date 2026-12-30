@@ -124,6 +124,8 @@ fn generate_test_batch(resolution: (u32, u32)) -> SceneBatch {
 
     SceneBatch {
         img_packed,
+        depth: None,
+        view_index: 0,
         has_alpha: false,
         alpha_mode: AlphaMode::Transparent,
         camera,
@@ -250,6 +252,8 @@ async fn train_with_zero_visible_does_not_crash() {
     let pixel = 0x80808080u32 as i32; // mid-grey, opaque; bit-cast to i32 for the dispatch backend
     let batch = SceneBatch {
         img_packed: TensorData::new(vec![pixel; 64 * 64], [64usize, 64]),
+        depth: None,
+        view_index: 0,
         has_alpha: false,
         alpha_mode: AlphaMode::Transparent,
         camera,

@@ -52,7 +52,10 @@ impl BrushMessage {
                 TrainMessage::EvalResult { .. } => BrushMessageKind::EvalResult,
                 TrainMessage::DoneTraining => BrushMessageKind::DoneTraining,
                 // Filtered before reaching JS; arm exists only for exhaustiveness.
-                TrainMessage::TrainConfig { .. } => BrushMessageKind::DoneLoading,
+                TrainMessage::TrainConfig { .. }
+                | TrainMessage::DepthSummary { .. }
+                | TrainMessage::Progress { .. }
+                | TrainMessage::Exported { .. } => BrushMessageKind::DoneLoading,
             },
             ProcessMessage::Warning { .. } => BrushMessageKind::Warning,
             ProcessMessage::DoneLoading => BrushMessageKind::DoneLoading,
