@@ -22,7 +22,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.101.0
           components: rustfmt, clippy
 
       - name: Install packages (Linux)
@@ -67,7 +67,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.101.0
           targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
@@ -94,7 +94,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          rust-version: "1.100.0"
+          rust-version: "1.101.0"
           log-level: error
           command: check
 
@@ -111,7 +111,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.101.0
 
       - uses: Swatinem/rust-cache@v2
         with:

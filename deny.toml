@@ -37,8 +37,6 @@ ignore = [
 ]
 
 [bans]
-# Keep flate2 at 1.1.9 in Cargo.lock: 1.1.10 adds a second miniz_oxide version.
-# After updating dependencies, run `cargo update -p flate2 --precise 1.1.9`.
 multiple-versions = "deny"
 deny = [
     { name = "openssl-sys", reason = "Use rustls" },
@@ -72,14 +70,29 @@ skip = [
     # rerun's re_auth is on base64 0.23, arrow/reqwest/tonic still on 0.22.
     { name = 'base64' },
 
-    # eframe 0.36 moved to pollster 1.0, rfd (latest 0.17.2) still on 0.4.
-    { name = 'pollster' },
-
-    # rerun 0.40 is on emath 0.37, egui still on 0.36.
-    { name = 'emath' },
-
     # rerun's re_protos pulls ordered-float 2 through prost-reflect.
     { name = 'ordered-float' },
+
+    # env_logger is on jiff 1, rerun still on 0.2.
+    { name = 'jiff' },
+    { name = 'jiff-core' },
+
+    # burn-autodiff is on parking_lot 0.13, everything else on 0.12.
+    { name = 'parking_lot' },
+    { name = 'parking_lot_core' },
+    { name = 'lock_api' },
+
+    # backtrace is on miniz_oxide 0.9, png and exr still on 0.8.
+    { name = 'miniz_oxide' },
+
+    # burn-ir is on strum 0.28, turso (via cubecl) still on 0.26.
+    { name = 'strum_macros' },
+
+    # Windows bindings of various ages, from jni, tokio, tracy and older windows-sys.
+    { name = 'windows-link' },
+    { name = 'windows-targets' },
+    { name = 'windows_x86_64_gnu' },
+    { name = 'windows_x86_64_msvc' },
 
     # Other
     { name = "core-foundation" },     # Egui has two?
@@ -95,28 +108,18 @@ skip = [
 
     { name = 'hashbrown' },
     { name = "rustc-hash" },
-    { name = "smithay-client-toolkit" },
     { name = "foldhash" },
-    { name = "calloop-wayland-source" },
-    { name = "calloop" },
     { name = "convert_case" },
     { name = "console" },
     { name = "jni-sys" },
     { name = "wasm-streams" },
 
-    # cubecl's turso cache pulls an older crypto and bindgen stack.
+    # cubecl's turso cache pulls an older bindgen stack.
     { name = "allocator-api2" },
-    { name = "block-buffer" },
-    { name = "crypto-common" },
-    { name = "digest" },
     { name = "nom" },
     { name = "prettyplease" },
     { name = "shlex" },
     { name = "unicode-width" },
-    # cubecl-opt and pliron disagree.
-    { name = "hi_sparse_bitset" },
-    # icu's derives are split across synstructure 0.13 and 0.14.
-    { name = "synstructure" },
 ]
 
 [licenses]

@@ -181,7 +181,7 @@ impl App {
             )
         };
 
-        egui_tiles::Tree::new("brush_tree", root_id, tiles)
+        egui_tiles::Tree::new(egui::Id::unique("brush_tree"), root_id, tiles)
     }
 
     /// Check if the loaded tree has all the required panels.

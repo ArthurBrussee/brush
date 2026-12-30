@@ -38,6 +38,7 @@ pub(crate) struct SplatGrads<B: Backend> {
 /// these run on concrete tensors from the inner backend's `Backward` impl.
 /// Wrapped so the allow reaches the generated Fusion impl, which binds every
 /// ordinary argument whether its metadata expression reads it or not.
+/// `Cube` is selected because burn dispatches the autodiff backend through it.
 mod bwd_ops {
     #![allow(unused_variables)]
     use super::{ProjectUniforms, SplatGrads, SplatRenderMode, project_bwd_metadata};
@@ -48,7 +49,7 @@ mod bwd_ops {
     use burn::tensor::Shape;
     use glam::Vec3;
 
-    #[burn::backend::backend_extension(Fusion)]
+    #[burn::backend::backend_extension(Cube, Fusion)]
     pub(crate) trait SplatBwdOps: Backend {
         /// Returns sparse `v_combined` `[num_visible, 10]` indexed by
         /// `compact_gid`: eight projected-splat gradients, then the raw opacity
