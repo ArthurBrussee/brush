@@ -50,7 +50,7 @@ pub(crate) fn decode_quat(value: u32) -> glam::Quat {
     let vals = [a, b, c];
 
     let mut quat = [0.0; 4];
-    quat[largest] = (1.0 - glam::vec3(a, b, c).length_squared()).sqrt();
+    quat[largest] = (1.0 - glam::vec3(a, b, c).length_squared()).max(0.0).sqrt();
 
     let mut ind = 0;
 
@@ -108,5 +108,60 @@ mod tests {
         assert!(result.y.is_finite());
         assert!(result.z.is_finite());
         assert!(result.w.is_finite());
+    }
+
+    #[wasm_bindgen_test(unsupported = test)]
+    fn test_decode_quat_extreme_values_are_finite() {
+        // Extreme 10-bit triples have a^2 + b^2 + c^2 > 1.0 (up to 1.5),
+        // which yields a negative radicand inside sqrt unless clamped to 0.0.
+        let extreme_cases = [
+            0x0000_0000_u32, // largest=0, a=b=c=0
+            0x3FFF_FFFF_u32, // largest=0, a=b=c=1023
+            0x7FFF_FFFF_u32, // largest=1, a=b=c=1023
+            0xBFFF_FFFF_u32, // largest=2, a=b=c=1023
+            0xFFFF_FFFF_u32, // largest=3, a=b=c=1023
+            // Boundary just over sum_sq = 1.0:
+            (1023 << 20) | (1023 << 10) | 513, // largest=0, a=1023, b=1023, c=513
+            (2 << 30) | 510,                   // largest=2, a=0, b=0, c=510
+        ];
+        for packed in extreme_cases {
+            let q = decode_quat(packed);
+            assert!(
+                q.is_finite(),
+                "decode_quat({packed:#010x}) produced non-finite quaternion {q:?}"
+            );
+        }
+        // Reconstructed largest component must clamp to 0.0 when radicand < 0.0.
+        assert_eq!(decode_quat(0x0000_0000).w, 0.0);
+        assert_eq!(decode_quat(0x3FFF_FFFF).w, 0.0);
+        assert_eq!(decode_quat(0x7FFF_FFFF).x, 0.0);
+        assert_eq!(decode_quat(0xBFFF_FFFF).y, 0.0);
+        assert_eq!(decode_quat(0xFFFF_FFFF).z, 0.0);
+    }
+
+    #[wasm_bindgen_test(unsupported = test)]
+    fn test_decode_quat_unit_inputs_unchanged() {
+        // Sample across all 4 largest indices inside the valid unit-quaternion domain.
+        for largest in 0..4_u32 {
+            let packed = (largest << 30) | (600 << 20) | (420 << 10) | 530;
+            let q = decode_quat(packed);
+            assert!(q.is_finite(), "expected finite quat for {packed:#010x}");
+            assert!(
+                (q.length() - 1.0).abs() < 1e-5,
+                "expected unit length for {packed:#010x}, got {}",
+                q.length()
+            );
+            // Verify largest slot holds the reconstructed positive component.
+            let components = [q.w, q.x, q.y, q.z];
+            let max_comp = components[largest as usize];
+            for (idx, &val) in components.iter().enumerate() {
+                if idx != largest as usize {
+                    assert!(
+                        max_comp >= val.abs(),
+                        "largest slot {largest} ({max_comp}) smaller than slot {idx} ({val})"
+                    );
+                }
+            }
+        }
     }
 }
