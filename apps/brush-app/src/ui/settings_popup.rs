@@ -83,6 +83,20 @@ fn draw_training(ui: &mut Ui, args: &mut TrainStreamConfig, enabled: bool) {
             .clamping(egui::SliderClamping::Never),
     );
 
+    ui.label("Appearance compensation").on_hover_text(
+        "Absorbs exposure and color changes between photos while training. Evaluation, the viewer and exports show the uncorrected splats.",
+    );
+    ui.add_enabled_ui(enabled, |ui| {
+        let tc = &mut args.train_config;
+        let mut mode = (tc.bilateral_grid, tc.ppisp);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut mode, (false, false), "Off");
+            ui.selectable_value(&mut mode, (true, false), "Bilateral grid");
+            ui.selectable_value(&mut mode, (false, true), "PPISP");
+        });
+        (tc.bilateral_grid, tc.ppisp) = mode;
+    });
+
     ui.collapsing("Learning rates", |ui| {
         let tc = &mut args.train_config;
         slider(

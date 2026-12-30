@@ -27,11 +27,13 @@ hashbrown.workspace = true
 ball-tree.workspace = true
 rayon.workspace = true
 
-tokio = { workspace = true, features = ["io-util", "rt"] }
+tokio = { workspace = true, features = ["io-util", "rt", "macros"] }
 burn = { workspace = true, features = ["autodiff"] }
+burn-cubecl.workspace = true
 brush-cube.path = "../brush-cube"
 
 [dev-dependencies]
+brush-vfs.path = "../brush-vfs"
 tokio = { workspace = true, features = ["macros", "rt"] }
 wasm-bindgen-test = "0.3"
 

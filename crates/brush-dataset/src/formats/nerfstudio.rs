@@ -264,7 +264,11 @@ async fn read_transforms_file(
             continue;
         }
 
-        let view = SceneView { image, camera };
+        let view = SceneView {
+            image,
+            camera,
+            camera_id: None,
+        };
         results.push(view);
     }
     Ok(results)
