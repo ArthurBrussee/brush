@@ -114,8 +114,11 @@ skip = [
     { name = "jni-sys" },
     { name = "wasm-streams" },
 
-    # cubecl's turso cache pulls an older bindgen stack.
+    # cubecl's turso cache pulls an older crypto and bindgen stack.
     { name = "allocator-api2" },
+    { name = "block-buffer" },
+    { name = "crypto-common" },
+    { name = "digest" },
     { name = "nom" },
     { name = "prettyplease" },
     { name = "shlex" },
