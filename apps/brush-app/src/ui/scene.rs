@@ -651,7 +651,7 @@ impl AppPane for ScenePanel {
                     // Store in egui memory that we want to show the confirm dialog
                     ui.ctx().memory_mut(|mem| {
                         mem.data
-                            .insert_temp(egui::Id::new("show_reset_confirm"), true);
+                            .insert_temp(egui::Id::unique("show_reset_confirm"), true);
                     });
                 } else {
                     process.reset_session();
@@ -1100,7 +1100,7 @@ impl AppPane for ScenePanel {
         // Reset confirmation dialog - check egui memory for the flag
         let show_reset_confirm = ui.ctx().memory(|mem| {
             mem.data
-                .get_temp::<bool>(egui::Id::new("show_reset_confirm"))
+                .get_temp::<bool>(egui::Id::unique("show_reset_confirm"))
                 .unwrap_or(false)
         });
 
@@ -1126,7 +1126,7 @@ impl AppPane for ScenePanel {
                             {
                                 ui.ctx().memory_mut(|mem| {
                                     mem.data
-                                        .insert_temp(egui::Id::new("show_reset_confirm"), false);
+                                        .insert_temp(egui::Id::unique("show_reset_confirm"), false);
                                 });
                                 process.reset_session();
                             }
@@ -1134,7 +1134,7 @@ impl AppPane for ScenePanel {
                             if ui.button("Cancel").clicked() {
                                 ui.ctx().memory_mut(|mem| {
                                     mem.data
-                                        .insert_temp(egui::Id::new("show_reset_confirm"), false);
+                                        .insert_temp(egui::Id::unique("show_reset_confirm"), false);
                                 });
                             }
                         });
