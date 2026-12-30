@@ -38,7 +38,7 @@ mod ui_mode {
 pub use ui_mode::UiMode;
 
 pub(crate) fn draw_checkerboard(ui: &egui::Ui, rect: egui::Rect, color: egui::Color32) {
-    let id = egui::Id::new("checkerboard");
+    let id = egui::Id::unique("checkerboard");
     let handle = ui
         .ctx()
         .data(|data| data.get_temp::<egui::TextureHandle>(id));

@@ -119,7 +119,7 @@ fn draw_pin(
         egui::pos2(x - 6.0, row_top),
         egui::pos2(x + 6.0, row_top + pin_total_height + 2.0),
     );
-    let response = ui.interact(hit_rect, ui.id().with(tooltip), egui::Sense::hover());
+    let response = ui.interact(hit_rect, ui.scope_id().with(tooltip), egui::Sense::hover());
     let radius = if response.hovered() {
         PIN_HOVER_RADIUS
     } else {

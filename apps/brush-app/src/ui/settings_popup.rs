@@ -534,7 +534,7 @@ impl SettingsPopup {
         Self {
             send_args: None,
             args: TrainStreamConfig::default(),
-            window_id: egui::Id::new(rand::random::<u64>()),
+            window_id: egui::Id::unique(rand::random::<u64>()),
             base_path: None,
             save_status: None,
         }
