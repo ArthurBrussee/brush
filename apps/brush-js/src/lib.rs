@@ -16,6 +16,19 @@ use tokio_stream::StreamExt;
 use wasm_bindgen::prelude::*;
 use web_sys::js_sys;
 
+// Run the static constructors (inventory/pliron registrations) once at
+// startup. Without this call the linker re-runs all of them on every
+// JS -> wasm call. See https://github.com/tracel-ai/burn/issues/5992.
+unsafe extern "C" {
+    fn __wasm_call_ctors();
+}
+
+#[wasm_bindgen(start)]
+pub fn wasm_start() {
+    // SAFETY: called exactly once, by wasm-bindgen, right after instantiation.
+    unsafe { __wasm_call_ctors() };
+}
+
 #[wasm_bindgen]
 #[derive(Clone, Copy, Debug)]
 pub enum BrushMessageKind {

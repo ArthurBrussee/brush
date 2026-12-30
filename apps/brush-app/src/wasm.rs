@@ -6,6 +6,21 @@ use wasm_bindgen::prelude::*;
 use crate::ui::UiMode;
 use crate::ui::app::App;
 
+// Run the static constructors (inventory/pliron registrations) once at
+// startup. Without an explicit call, the wasm linker treats the module as
+// "command-style" and re-runs every constructor at the start of *each*
+// exported function, i.e. on every JS -> wasm callback. That made each
+// training step spend most of its time re-registering pliron types.
+unsafe extern "C" {
+    fn __wasm_call_ctors();
+}
+
+#[wasm_bindgen(start)]
+pub fn wasm_start() {
+    // SAFETY: called exactly once, by wasm-bindgen, right after instantiation.
+    unsafe { __wasm_call_ctors() };
+}
+
 // THREE.js Vector3 bindings.
 #[wasm_bindgen]
 extern "C" {
