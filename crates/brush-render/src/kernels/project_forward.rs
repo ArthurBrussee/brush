@@ -145,5 +145,9 @@ pub fn project_forward_kernel(
 
     let write_id = Atomic::fetch_add(&num_visible[0], 1u32);
     global_from_compact_gid[write_id as usize] = global_gid;
-    depths[write_id as usize] = mean_c.z();
+    // Fisheyes see past 90° off axis, where z stops growing with distance.
+    depths[write_id as usize] = match camera_model {
+        CameraModel::Pinhole | CameraModel::RadialTangential8(_) => mean_c.z(),
+        CameraModel::KannalaBrandt4(_) | CameraModel::ThinPrismFisheye(_) => mean_c.length(),
+    };
 }
