@@ -343,6 +343,10 @@ fn build_camera_model(colmap_camera: &ColmapCamera) -> CameraModel {
             p2: p[7] as f32,
         }),
         // Fisheye variants → KB4 with unused k's zeroed.
+        // SIMPLE_FISHEYE: f cx cy, FISHEYE: fx fy cx cy (equidistant, no distortion).
+        ColmapCameraModel::SimpleFisheye | ColmapCameraModel::Fisheye => {
+            KannalaBrandt4(KannalaBrandt4Params::default())
+        }
         // SIMPLE_RADIAL_FISHEYE: f cx cy k1
         ColmapCameraModel::SimpleRadialFisheye => KannalaBrandt4(KannalaBrandt4Params {
             k1: p[3] as f32,
@@ -654,6 +658,33 @@ mod tests {
             // Training usually runs downscaled: the focal scales with it.
             let half = cam.focal(glam::uvec2(1920, 1920));
             assert!((half.x - fx / 2.0).abs() < 1e-2, "fx = {}", half.x);
+        }
+    }
+
+    #[tokio::test]
+    async fn loads_undistorted_fisheye_models() {
+        let model = CameraModel::KannalaBrandt4(Default::default());
+        for (params, fy) in [
+            (format!("SIMPLE_FISHEYE {IMG_W} {IMG_H} {FX} {CX} {CY}"), FX),
+            (format!("FISHEYE {IMG_W} {IMG_H} {FX} {FY} {CX} {CY}"), FY),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_test_dataset(dir.path()).await;
+            tokio::fs::write(
+                dir.path().join("sparse/0/cameras.txt"),
+                format!("1 {params}\n"),
+            )
+            .await
+            .unwrap();
+            let result = load_test_dataset(dir.path(), None).await;
+
+            let cam = &result.dataset.train.views[0].camera;
+            assert_eq!(cam.camera_model, model, "{params}");
+            let size = glam::uvec2(IMG_W, IMG_H);
+            let focal = glam::vec2(FX as f32, fy as f32);
+            assert!((cam.focal(size) - focal).length() < 1e-3, "{params}");
+            let center = glam::vec2(CX as f32, CY as f32);
+            assert!((cam.center(size) - center).length() < 1e-3, "{params}");
         }
     }
 }
