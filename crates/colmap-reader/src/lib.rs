@@ -299,8 +299,14 @@ async fn read_cameras_binary<R: AsyncRead + Unpin>(mut reader: R) -> io::Result<
         let width = reader.read_u64_le().await?;
         let height = reader.read_u64_le().await?;
 
-        let model = ColmapCameraModel::from_id(model_id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid camera model"))?;
+        let model = ColmapCameraModel::from_id(model_id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "cameras.bin (camera id {camera_id}): unsupported camera model id {model_id}"
+                ),
+            )
+        })?;
 
         let num_params = model.num_params();
         let mut params = Vec::with_capacity(num_params);
@@ -734,6 +740,17 @@ mod tests {
         let reader = Cursor::new(wrong_params.as_bytes());
         let result = read_cameras_text(reader).await;
         assert!(result.is_err());
+    }
+
+    #[wasm_bindgen_test(unsupported = tokio::test)]
+    async fn test_binary_unsupported_model_names_id() {
+        let mut data = 1u64.to_le_bytes().to_vec();
+        data.extend(7i32.to_le_bytes()); // camera id
+        data.extend(17i32.to_le_bytes()); // EQUIRECTANGULAR
+        data.extend(800u64.to_le_bytes());
+        data.extend(400u64.to_le_bytes());
+        let err = read_cameras_binary(Cursor::new(data)).await.unwrap_err();
+        assert!(err.to_string().contains("model id 17"), "{err}");
     }
 
     #[wasm_bindgen_test(unsupported = tokio::test)]
