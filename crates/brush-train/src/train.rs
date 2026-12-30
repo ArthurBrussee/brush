@@ -380,11 +380,6 @@ impl SplatTrainer {
 
         optimizer.transforms.scaling = Some(lr_scaling);
 
-        // Start the optimizer on an empty fusion queue. Burn only fuses so many
-        // ops at a time, and left over ops from the backward make that window
-        // close halfway through Adam, which costs extra passes over the SH moments.
-        device.flush().expect("Failed to flush the backward pass");
-
         splats = trace_span!("Optimizer step").in_scope(|| {
             splats.transforms = trace_span!("Transforms step").in_scope(|| {
                 step_param(
