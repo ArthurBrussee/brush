@@ -120,7 +120,7 @@ pub fn calculate_projection_vjp(
             projection_jacobian,
             mean_c,
             cov_c,
-            u,
+            u.pinhole_params,
             v_cov2d,
             v_mean2d,
             params,

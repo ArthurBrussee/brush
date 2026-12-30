@@ -28,6 +28,7 @@ anyhow.workspace = true
 # The binary needs a multi-thread runtime; the lib alone doesn't.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
+libc = "0.2"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
