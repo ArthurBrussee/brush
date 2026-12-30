@@ -18,6 +18,8 @@ pub enum ColmapCameraModel {
     SimpleRadialFisheye,
     RadialFisheye,
     ThinPrismFisheye,
+    SimpleFisheye,
+    Fisheye,
 }
 
 impl ColmapCameraModel {
@@ -34,6 +36,8 @@ impl ColmapCameraModel {
             8 => Some(Self::SimpleRadialFisheye),
             9 => Some(Self::RadialFisheye),
             10 => Some(Self::ThinPrismFisheye),
+            14 => Some(Self::SimpleFisheye),
+            15 => Some(Self::Fisheye),
             _ => None,
         }
     }
@@ -51,6 +55,8 @@ impl ColmapCameraModel {
             "SIMPLE_RADIAL_FISHEYE" => Some(Self::SimpleRadialFisheye),
             "RADIAL_FISHEYE" => Some(Self::RadialFisheye),
             "THIN_PRISM_FISHEYE" => Some(Self::ThinPrismFisheye),
+            "SIMPLE_FISHEYE" => Some(Self::SimpleFisheye),
+            "FISHEYE" => Some(Self::Fisheye),
             _ => None,
         }
     }
@@ -68,6 +74,8 @@ impl ColmapCameraModel {
             Self::SimpleRadialFisheye => 4,
             Self::RadialFisheye => 5,
             Self::ThinPrismFisheye => 12,
+            Self::SimpleFisheye => 3,
+            Self::Fisheye => 4,
         }
     }
 }
@@ -128,6 +136,8 @@ impl ColmapCamera {
             ColmapCameraModel::SimpleRadialFisheye => 0,
             ColmapCameraModel::RadialFisheye => 0,
             ColmapCameraModel::ThinPrismFisheye => 1,
+            ColmapCameraModel::SimpleFisheye => 0,
+            ColmapCameraModel::Fisheye => 1,
         }];
         (x, y)
     }
@@ -145,6 +155,8 @@ impl ColmapCamera {
             ColmapCameraModel::SimpleRadialFisheye => 1,
             ColmapCameraModel::RadialFisheye => 1,
             ColmapCameraModel::ThinPrismFisheye => 2,
+            ColmapCameraModel::SimpleFisheye => 1,
+            ColmapCameraModel::Fisheye => 2,
         }] as f32;
         let y = self.params[match self.model {
             ColmapCameraModel::SimplePinhole => 2,
@@ -158,6 +170,8 @@ impl ColmapCamera {
             ColmapCameraModel::SimpleRadialFisheye => 2,
             ColmapCameraModel::RadialFisheye => 2,
             ColmapCameraModel::ThinPrismFisheye => 3,
+            ColmapCameraModel::SimpleFisheye => 2,
+            ColmapCameraModel::Fisheye => 3,
         }] as f32;
         glam::vec2(x, y)
     }
@@ -649,6 +663,8 @@ mod tests {
             (1, "PINHOLE", 4),
             (4, "OPENCV", 8),
             (6, "FULL_OPENCV", 12),
+            (14, "SIMPLE_FISHEYE", 3),
+            (15, "FISHEYE", 4),
         ];
 
         for (id, name, expected_params) in models {
