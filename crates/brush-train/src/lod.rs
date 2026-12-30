@@ -35,6 +35,8 @@ pub async fn decimate_to_count(mut splats: Splats, scores: &[f32], target_count:
     splats.raw_opacities = splats
         .raw_opacities
         .map(|o| o.select(0, keep_tensor.clone()));
+    // The 3D-filter floor is per splat, so it has to follow the kept rows.
+    splats.min_scale = splats.min_scale.map(|f| f.select(0, keep_tensor));
 
     splats
 }
@@ -139,4 +141,43 @@ pub async fn compute_pup_scores(
         .iter()
         .map(log_det_6x6)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brush_render::gaussian_splats::SplatRenderMode;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[cfg(target_family = "wasm")]
+    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
+
+    #[wasm_bindgen_test(unsupported = tokio::test)]
+    async fn decimate_keeps_floor_aligned() {
+        let device = Device::from(brush_cube::test_helpers::test_device().await);
+        let n = 4;
+        let splats = Splats::from_tensor_data(
+            Tensor::zeros([n, 3], &device),
+            Tensor::ones([n, 4], &device),
+            Tensor::zeros([n, 3], &device),
+            Tensor::zeros([n, 1, 3], &device),
+            Tensor::zeros([n], &device),
+            SplatRenderMode::Default,
+        )
+        .with_min_scale(Tensor::from_floats([0.1, 0.2, 0.3, 0.4], &device));
+
+        let kept = decimate_to_count(splats, &[1.0, 4.0, 2.0, 3.0], 2).await;
+
+        // Folds the floor in, which needs one entry per remaining splat.
+        assert_eq!(kept.scales().dims(), [2, 3]);
+        let floor = kept
+            .min_scale
+            .expect("Floor should be kept")
+            .into_data_async()
+            .await
+            .expect("Failed to read floor")
+            .try_into_vec::<f32>()
+            .expect("Failed to convert floor");
+        assert_eq!(floor, [0.2, 0.4]);
+    }
 }
