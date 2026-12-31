@@ -82,8 +82,8 @@ pub fn create_random_splats(
             // Log-uniform depth so we don't over-pack near the camera
             let depth = (rng.random_range(ln_near..ln_far)).exp();
 
-            // Camera looks along -Z in local space
-            let local_point = Vec3::new(dx * depth, dy * depth, -depth);
+            // Camera looks along +Z in local space
+            let local_point = Vec3::new(dx * depth, dy * depth, depth);
             let world_point = local_to_world.transform_point3(local_point);
 
             [world_point.x, world_point.y, world_point.z]
@@ -247,6 +247,50 @@ pub fn to_init_splats(data: SplatData, mode: SplatRenderMode, device: &Device) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brush_render::kernels::camera_model::CameraModel;
+    use rand::SeedableRng;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[cfg(target_family = "wasm")]
+    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
+
+    #[wasm_bindgen_test(unsupported = tokio::test)]
+    async fn random_splats_are_in_view_of_their_camera() {
+        let device = Device::from(brush_cube::test_helpers::test_device().await);
+        let camera = Camera::new(
+            Vec3::new(1.0, -2.0, 3.0),
+            glam::Quat::from_euler(glam::EulerRot::XYZ, 0.4, 1.1, -0.7),
+            0.9,
+            0.6,
+            glam::Vec2::splat(0.5),
+            CameraModel::Pinhole,
+        );
+        let splats = create_random_splats(
+            &RandomSplatsConfig { init_count: 200 },
+            &[camera],
+            Some(2.0),
+            &mut rand::rngs::StdRng::seed_from_u64(0),
+            SplatRenderMode::Default,
+            &device,
+        );
+
+        let means = splats
+            .means()
+            .into_data_async()
+            .await
+            .expect("Failed to read means")
+            .try_into_vec::<f32>()
+            .expect("Failed to convert means");
+        for mean in means.as_chunks::<3>().0 {
+            let local = camera
+                .world_to_local()
+                .transform_point3(Vec3::from_array(*mean));
+            assert!(local.z > 0.0, "Behind the camera: {local}");
+            let (x, y) = (local.x / local.z, local.y / local.z);
+            assert!(x.abs() < 0.451f32.tan(), "Outside the view: {local}");
+            assert!(y.abs() < 0.301f32.tan(), "Outside the view: {local}");
+        }
+    }
 
     #[test]
     fn bounds_from_pos_all_nan_does_not_panic() {
