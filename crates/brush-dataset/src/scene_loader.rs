@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use brush_async::Actor;
 use burn::tensor::TensorData;
@@ -56,6 +59,45 @@ impl BatchCache {
     }
 }
 
+/// Epoch-shuffled view order shared by all loader tasks, so every view is
+/// drawn once before any repeats. Shuffling per task instead would interleave
+/// many independent epochs, which is close to sampling with replacement.
+///
+/// The order depends only on `(seed, epoch)`: each task derives it locally and
+/// the shared counter hands out every position exactly once.
+struct ViewOrder {
+    next: Arc<AtomicUsize>,
+    seed: u64,
+    epoch: Option<usize>,
+    order: Vec<usize>,
+}
+
+impl ViewOrder {
+    fn new(next: Arc<AtomicUsize>, n_views: usize, seed: u64) -> Self {
+        assert!(n_views > 0, "Need at least one view in dataset");
+        Self {
+            next,
+            seed,
+            epoch: None,
+            order: (0..n_views).collect(),
+        }
+    }
+
+    fn next_view(&mut self) -> usize {
+        let n = self.next.fetch_add(1, Ordering::Relaxed);
+        let (epoch, pos) = (n / self.order.len(), n % self.order.len());
+        if self.epoch != Some(epoch) {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(self.seed.wrapping_add(epoch as u64));
+            // Start from the identity: tasks can skip epochs, so the result
+            // can't depend on the previous order.
+            self.order = (0..self.order.len()).collect();
+            self.order.shuffle(&mut rng);
+            self.epoch = Some(epoch);
+        }
+        self.order[pos]
+    }
+}
+
 pub struct SceneLoader {
     rx: mpsc::Receiver<SceneBatch>,
     // Owns the loader actor threads. Dropping cancels them; their
@@ -86,7 +128,7 @@ impl SceneLoader {
             config.max_scene_batch_cache_size,
         )));
 
-        let mut task_idx: u64 = 0;
+        let next = Arc::new(AtomicUsize::new(0));
         let actors: Vec<Actor> = (0..n_actors)
             .map(|i| {
                 let actor = Actor::new(&format!("dataloader-{i}"));
@@ -94,10 +136,9 @@ impl SceneLoader {
                     let views = views.clone();
                     let cache = cache.clone();
                     let tx = tx.clone();
-                    let task_seed = seed.wrapping_add(task_idx);
-                    task_idx += 1;
+                    let order = ViewOrder::new(next.clone(), views.len(), seed);
                     actor
-                        .run(move || run_loader(views, cache, tx, task_seed))
+                        .run(move || run_loader(views, cache, tx, order))
                         .detach();
                 }
                 actor
@@ -122,17 +163,10 @@ async fn run_loader(
     views: Arc<Vec<crate::scene::SceneView>>,
     cache: Arc<Mutex<BatchCache>>,
     tx: mpsc::Sender<SceneBatch>,
-    seed: u64,
+    mut order: ViewOrder,
 ) {
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let mut shuffled: Vec<usize> = Vec::new();
-
     loop {
-        if shuffled.is_empty() {
-            shuffled = (0..views.len()).collect();
-            shuffled.shuffle(&mut rng);
-        }
-        let index = shuffled.pop().expect("Need at least one view in dataset");
+        let index = order.next_view();
         let view = &views[index];
 
         let cached = cache.lock().await.get(index);
@@ -178,4 +212,32 @@ async fn run_loader(
 fn share_packed(data: TensorData) -> TensorData {
     let (bytes, shape, dtype) = data.into_parts();
     TensorData::from_bytes(bytes.into_shared(), shape, dtype)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tasks_share_one_epoch_order() {
+        const VIEWS: usize = 7;
+        let next = Arc::new(AtomicUsize::new(0));
+        let mut tasks: Vec<_> = (0..3)
+            .map(|_| ViewOrder::new(next.clone(), VIEWS, 42))
+            .collect();
+        // Uneven interleaving, so tasks skip epochs.
+        let drawn: Vec<usize> = (0..VIEWS * 20)
+            .map(|i| tasks[if i % 11 == 0 { 2 } else { (i / 9) % 2 }].next_view())
+            .collect();
+        for epoch in drawn.chunks(VIEWS) {
+            let mut seen = epoch.to_vec();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..VIEWS).collect::<Vec<_>>());
+        }
+        assert_ne!(drawn[..VIEWS], drawn[VIEWS..2 * VIEWS]);
+
+        // Same seed, one task: identical order.
+        let mut single = ViewOrder::new(Arc::default(), VIEWS, 42);
+        assert!(drawn.iter().all(|&view| view == single.next_view()));
+    }
 }
