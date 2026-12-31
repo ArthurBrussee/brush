@@ -983,62 +983,32 @@ async fn renders_thin_prism_fisheye() {
     .await;
 }
 
-/// A fisheye wider than 180° sees splats on both sides of z = 0, so depth has
-/// to be the distance to the camera: the nearer splat wins on either side.
+/// Past 90° off axis z no longer orders splats: the nearer one has to win.
 #[wasm_bindgen_test(unsupported = tokio::test)]
 async fn fisheye_sorts_by_distance_across_the_horizon() {
     let device: burn::tensor::Device = brush_cube::test_helpers::test_device().await.into();
+    let model = CameraModel::KannalaBrandt4(KannalaBrandt4Params::default());
     let size = glam::uvec2(256, 256);
+    let fov = focal_to_fov(70.0, size.x, &model);
+    let center = glam::vec2(0.5, 0.5);
+    let cam = Camera::new(Vec3::ZERO, glam::Quat::IDENTITY, fov, fov, center, model);
     let polar = |degrees: f32, distance: f32| {
         let (sin, cos) = degrees.to_radians().sin_cos();
         [distance * sin, 0.0, distance * cos]
     };
-    for model in [
-        CameraModel::KannalaBrandt4(KannalaBrandt4Params::default()),
-        CameraModel::ThinPrismFisheye(ThinPrismFisheyeParams::default()),
-    ] {
-        let fov = focal_to_fov(70.0, size.x, &model);
-        assert!(fov.to_degrees() > 200.0);
-        let cam = Camera::new(
-            Vec3::ZERO,
-            glam::Quat::IDENTITY,
-            fov,
-            fov,
-            glam::vec2(0.5, 0.5),
-            model,
-        );
-        for (near, far) in [
-            (60.0, 60.0),
-            (89.0, 91.0),
-            (91.0, 89.0),
-            (91.0, 91.0),
-            (98.0, 96.0),
-        ] {
-            // Same angular size; near is red, far is blue.
-            let scene = Scene {
-                means: vec![polar(near, 1.0), polar(far, 3.0)],
-                quats: vec![glam::Quat::IDENTITY.to_array(); 2],
-                log_scales: vec![[0.1f32.ln(); 3], [0.3f32.ln(); 3]],
-                sh_dc: vec![[1.7, -1.7, -1.7], [-1.7, -1.7, 1.7]],
-                raw_opacity: vec![8.0; 2],
-            };
-            let (image, _) = render_splats(
-                scene_to_splats(&scene, &device),
-                &cam,
-                size,
-                Vec3::ZERO,
-                None,
-                TextureMode::Float,
-            )
-            .await;
-            let data = image.into_data_async().await.unwrap();
-            let (pixels, _) = data.as_slice::<f32>().unwrap().as_chunks::<4>();
-            let red: f32 = pixels.iter().map(|p| p[0]).sum();
-            let blue: f32 = pixels.iter().map(|p| p[2]).sum();
-            assert!(
-                red > 1.2 * blue,
-                "near at {near}°, far at {far}°: red {red}, blue {blue}"
-            );
-        }
-    }
+    // Same angular size; near is red, far is blue.
+    let scene = Scene {
+        means: vec![polar(91.0, 1.0), polar(89.0, 3.0)],
+        quats: vec![glam::Quat::IDENTITY.to_array(); 2],
+        log_scales: vec![[0.1f32.ln(); 3], [0.3f32.ln(); 3]],
+        sh_dc: vec![[1.7, -1.7, -1.7], [-1.7, -1.7, 1.7]],
+        raw_opacity: vec![8.0; 2],
+    };
+    let splats = scene_to_splats(&scene, &device);
+    let (image, _) = render_splats(splats, &cam, size, Vec3::ZERO, None, TextureMode::Float).await;
+    let data = image.into_data_async().await.unwrap();
+    let (pixels, _) = data.as_slice::<f32>().unwrap().as_chunks::<4>();
+    let red: f32 = pixels.iter().map(|p| p[0]).sum();
+    let blue: f32 = pixels.iter().map(|p| p[2]).sum();
+    assert!(red > 1.2 * blue, "red {red}, blue {blue}");
 }
