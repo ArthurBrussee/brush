@@ -43,18 +43,21 @@ pub fn prefix_sum(input: CubeTensor) -> CubeTensor {
         let blocks = level_len.div_ceil(BLOCK_SIZE_USIZE);
         let out = create_tensor([level_len], &device, dtype);
         let sums = create_tensor([blocks], &device, dtype);
-        kernels::scan_blocks_kernel::launch(
-            &client,
-            calculate_cube_count_elemwise(
+        // SAFETY: elements are gated on the length, `sums` has a slot per block.
+        unsafe {
+            kernels::scan_blocks_kernel::launch_unchecked(
                 &client,
-                level_len,
-                CubeDim::new_1d(BLOCK_SIZE_USIZE as u32),
-            ),
-            cube_dim,
-            level_input.into_tensor_arg(),
-            out.clone().into_tensor_arg(),
-            sums.clone().into_tensor_arg(),
-        );
+                calculate_cube_count_elemwise(
+                    &client,
+                    level_len,
+                    CubeDim::new_1d(BLOCK_SIZE_USIZE as u32),
+                ),
+                cube_dim,
+                level_input.into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                sums.clone().into_tensor_arg(),
+            );
+        }
         scanned.push(out);
         if blocks == 1 {
             break;
@@ -66,13 +69,16 @@ pub fn prefix_sum(input: CubeTensor) -> CubeTensor {
     // Unwind: the scanned block sums of level l+1 are the offsets for level l.
     for l in (0..scanned.len() - 1).rev() {
         let len = scanned[l].shape()[0];
-        kernels::add_block_offsets_kernel::launch(
-            &client,
-            calculate_cube_count_elemwise(&client, len, cube_dim),
-            cube_dim,
-            scanned[l + 1].clone().into_tensor_arg(),
-            scanned[l].clone().into_tensor_arg(),
-        );
+        // SAFETY: `scanned[l + 1]` has a slot per block of `scanned[l]`.
+        unsafe {
+            kernels::add_block_offsets_kernel::launch_unchecked(
+                &client,
+                calculate_cube_count_elemwise(&client, len, cube_dim),
+                cube_dim,
+                scanned[l + 1].clone().into_tensor_arg(),
+                scanned[l].clone().into_tensor_arg(),
+            );
+        }
     }
 
     scanned.swap_remove(0)

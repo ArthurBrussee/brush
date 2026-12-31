@@ -64,18 +64,21 @@ async fn emitted_tiles(splats: &[Splat]) -> Vec<Vec<u32>> {
     let gids = create_tensor([num_slots], &device, DType::U32);
 
     let cube_dim = CubeDim::new_1d(WG_SIZE);
-    map_gaussians_to_intersect_kernel::launch(
-        &client,
-        calculate_cube_count_elemwise(&client, splats.len(), cube_dim),
-        cube_dim,
-        create_tensor_from_slice(&projected, &device, DType::F32).into_tensor_arg(),
-        create_tensor_from_slice(&cum_counts, &device, DType::U32).into_tensor_arg(),
-        tile_ids.clone().into_tensor_arg(),
-        gids.into_tensor_arg(),
-        TILE_BW,
-        TILE_BH,
-        splats.len() as u32,
-    );
+    // SAFETY: the same sizes the renderer uses.
+    unsafe {
+        map_gaussians_to_intersect_kernel::launch_unchecked(
+            &client,
+            calculate_cube_count_elemwise(&client, splats.len(), cube_dim),
+            cube_dim,
+            create_tensor_from_slice(&projected, &device, DType::F32).into_tensor_arg(),
+            create_tensor_from_slice(&cum_counts, &device, DType::U32).into_tensor_arg(),
+            tile_ids.clone().into_tensor_arg(),
+            gids.into_tensor_arg(),
+            TILE_BW,
+            TILE_BH,
+            splats.len() as u32,
+        );
+    }
 
     let tile_ids = MainBackendBase::int_into_data(tile_ids)
         .await

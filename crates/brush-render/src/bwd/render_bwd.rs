@@ -64,33 +64,41 @@ impl SplatBwdOps for CubeBackend {
                 CasAtomicAdd, HfAtomicAdd, rasterize_backwards_kernel,
             };
             if hard_floats {
-                rasterize_backwards_kernel::launch::<HfAtomicAdd>(
-                    &client,
-                    cube_count,
-                    cube_dim,
-                    compact_gid_from_isect.into_tensor_arg(),
-                    tile_offsets.into_linear_view(),
-                    projected_splats.into_tensor_arg(),
-                    out_img.into_tensor_arg(),
-                    v_output.into_linear_view(),
-                    v_combined.clone().into_tensor_arg(),
-                    uniforms,
-                    smooth_cutoff,
-                );
+                // SAFETY: same ranges and pixel gates as the forward; `v_combined` has a row
+                // per visible splat.
+                unsafe {
+                    rasterize_backwards_kernel::launch_unchecked::<HfAtomicAdd>(
+                        &client,
+                        cube_count,
+                        cube_dim,
+                        compact_gid_from_isect.into_tensor_arg(),
+                        tile_offsets.into_linear_view(),
+                        projected_splats.into_tensor_arg(),
+                        out_img.into_tensor_arg(),
+                        v_output.into_linear_view(),
+                        v_combined.clone().into_tensor_arg(),
+                        uniforms,
+                        smooth_cutoff,
+                    );
+                }
             } else {
-                rasterize_backwards_kernel::launch::<CasAtomicAdd>(
-                    &client,
-                    cube_count,
-                    cube_dim,
-                    compact_gid_from_isect.into_tensor_arg(),
-                    tile_offsets.into_linear_view(),
-                    projected_splats.into_tensor_arg(),
-                    out_img.into_tensor_arg(),
-                    v_output.into_linear_view(),
-                    v_combined.clone().into_tensor_arg(),
-                    uniforms,
-                    smooth_cutoff,
-                );
+                // SAFETY: same ranges and pixel gates as the forward; `v_combined` has a row
+                // per visible splat.
+                unsafe {
+                    rasterize_backwards_kernel::launch_unchecked::<CasAtomicAdd>(
+                        &client,
+                        cube_count,
+                        cube_dim,
+                        compact_gid_from_isect.into_tensor_arg(),
+                        tile_offsets.into_linear_view(),
+                        projected_splats.into_tensor_arg(),
+                        out_img.into_tensor_arg(),
+                        v_output.into_linear_view(),
+                        v_combined.clone().into_tensor_arg(),
+                        uniforms,
+                        smooth_cutoff,
+                    );
+                }
             }
         });
 
@@ -131,26 +139,30 @@ impl SplatBwdOps for CubeBackend {
         let cube_dim = CubeDim::new_1d(kernels::project_backwards::WG_SIZE);
 
         tracing::trace_span!("ProjectBackwards").in_scope(|| {
-            kernels::project_backwards::project_backwards_kernel::launch(
-                &client,
-                calculate_cube_count_elemwise(&client, rows, cube_dim),
-                cube_dim,
-                transforms.into_linear_view(),
-                sh_coeffs.into_linear_view(),
-                raw_opac.into_linear_view(),
-                min_scale.into_linear_view(),
-                global_from_compact_gid.into_tensor_arg(),
-                v_combined.into_linear_view(),
-                v_transforms.clone().into_tensor_arg(),
-                v_coeffs.clone().into_tensor_arg(),
-                v_raw_opac.clone().into_tensor_arg(),
-                v_refine_weight.clone().into_tensor_arg(),
-                uniforms,
-                mip_splat,
-                has_min_scale,
-                project_uniforms.sh_degree,
-                project_uniforms.camera_model,
-            );
+            // SAFETY: rows are gated on `num_visible`, and every output has one more row
+            // than that.
+            unsafe {
+                kernels::project_backwards::project_backwards_kernel::launch_unchecked(
+                    &client,
+                    calculate_cube_count_elemwise(&client, rows, cube_dim),
+                    cube_dim,
+                    transforms.into_linear_view(),
+                    sh_coeffs.into_linear_view(),
+                    raw_opac.into_linear_view(),
+                    min_scale.into_linear_view(),
+                    global_from_compact_gid.into_tensor_arg(),
+                    v_combined.into_linear_view(),
+                    v_transforms.clone().into_tensor_arg(),
+                    v_coeffs.clone().into_tensor_arg(),
+                    v_raw_opac.clone().into_tensor_arg(),
+                    v_refine_weight.clone().into_tensor_arg(),
+                    uniforms,
+                    mip_splat,
+                    has_min_scale,
+                    project_uniforms.sh_degree,
+                    project_uniforms.camera_model,
+                );
+            }
         });
 
         SplatGrads {

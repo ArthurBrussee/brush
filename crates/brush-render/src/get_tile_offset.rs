@@ -7,7 +7,7 @@ use burn::cubecl::std::tensor::layout::linear::LinearViewMut;
 #[doc(hidden)]
 pub const CHECKS_PER_ITER: u32 = 8;
 
-#[cube(launch)]
+#[cube(launch_unchecked)]
 pub fn get_tile_offsets(
     num_inter: u32,
     num_tiles: u32,

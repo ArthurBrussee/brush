@@ -9,7 +9,7 @@ use super::helpers::{compute_bbox_extent, get_tile_bbox, read_main_splat, tile_r
 
 pub const WG_SIZE: u32 = 256;
 
-#[cube(launch)]
+#[cube(launch_unchecked)]
 pub fn map_gaussians_to_intersect_kernel(
     projected: &Tensor<f32>,
     splat_cum_hit_counts: &Tensor<u32>,

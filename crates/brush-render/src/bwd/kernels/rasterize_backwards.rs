@@ -98,7 +98,7 @@ impl AtomicAddF32 for CasAtomicAdd {
     }
 }
 
-#[cube(launch)]
+#[cube(launch_unchecked)]
 pub fn rasterize_backwards_kernel<A: AtomicAddF32>(
     compact_gid_from_isect: &Tensor<u32>,
     tile_offsets: &LinearView<'_, u32>,

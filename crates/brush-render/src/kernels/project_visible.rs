@@ -20,7 +20,7 @@ pub const WG_SIZE: u32 = 256;
 // `semicolon_if_nothing_returned`. False positive — the macro already provides
 // the semicolon. Silence here rather than in the kernel body.
 #[allow(clippy::semicolon_if_nothing_returned)]
-#[cube(launch)]
+#[cube(launch_unchecked)]
 pub fn project_visible_kernel(
     transforms: &LinearView<'_, f32>,
     coeffs: &LinearView<'_, f32>,
