@@ -44,6 +44,8 @@ impl Camera {
             && self.center_uv.is_finite()
             && self.position.is_finite()
             && self.rotation.is_finite()
+            // Also catches non-finite radial distortion coefficients.
+            && self.focal(glam::UVec2::ONE).is_finite()
     }
 
     pub fn focal(&self, img_size: glam::UVec2) -> glam::Vec2 {
@@ -91,8 +93,8 @@ impl Camera {
 }
 
 // Converts field of view to focal length. The exact inverse of `focal_to_fov`
-// for every positive focal, including fisheye fovs that reach past the fold
-// of the distortion polynomial (see `kb4_edge_d`).
+// for every positive focal, including fovs that reach past the fold of the
+// distortion polynomial (see `edge_d`).
 pub fn fov_to_focal(fov: f64, pixels: u32, model: &CameraModel) -> f64 {
     let half_fov = fov / 2.0;
     let r_pix = (pixels as f64) / 2.0;
@@ -101,20 +103,17 @@ pub fn fov_to_focal(fov: f64, pixels: u32, model: &CameraModel) -> f64 {
     let projected = match model {
         Pinhole => half_fov.tan(),
         KannalaBrandt4(p) => kb4_edge_d(half_fov, p),
-        RadialTangential8(p) => {
-            let r = half_fov.tan();
-            r * rt8_radial(r, p)
-        }
+        RadialTangential8(p) => edge_d(half_fov.tan(), rt8_fold_radius(p), |r| rt8_d(r, p)),
         ThinPrismFisheye(p) => kb4_edge_d(half_fov, &p.kb4),
     };
 
     r_pix / projected
 }
 
-// Converts focal length to field of view. When a fisheye's image edge lies
-// past the fold of its distortion polynomial no angle maps to it; the result
-// is then larger than twice the fold angle and only encodes the focal (see
-// `kb4_edge_theta`).
+// Converts focal length to field of view. When a lens' image edge lies past
+// the fold of its distortion polynomial no angle maps to it; the result is
+// then larger than twice the fold angle and only encodes the focal (see
+// `edge_d`).
 pub fn focal_to_fov(focal: f64, pixels: u32, model: &CameraModel) -> f64 {
     let r_pix = (pixels as f64) / 2.0;
     let r_norm = r_pix / focal; // distorted normalized radius (= d(θ) for KB4)
@@ -122,10 +121,7 @@ pub fn focal_to_fov(focal: f64, pixels: u32, model: &CameraModel) -> f64 {
     let half_fov = match model {
         Pinhole => r_norm.atan(),
         KannalaBrandt4(p) => kb4_edge_theta(r_norm, p),
-        RadialTangential8(p) => {
-            let r_undist = rt8_undistort_radius(r_norm, p);
-            r_undist.atan()
-        }
+        RadialTangential8(p) => invert_edge_d(r_norm, rt8_fold_radius(p), |r| rt8_d(r, p)).atan(),
         ThinPrismFisheye(p) => kb4_edge_theta(r_norm, &p.kb4),
     };
 
@@ -161,27 +157,35 @@ fn kb4_dd_dtheta(theta: f64, p: &KannalaBrandt4Params) -> f64 {
 // ultrawide fits fold well inside the hemisphere (a phone ultrawide peaks
 // around 65° and goes negative past 80°). Past the fold, points project
 // mirrored back into the image with garbage radii, so the renderer must not
-// let them through the angular cull. Returns π for models without a fold.
+// let them through the angular cull. Barrel distortion on a perspective lens
+// folds the same way. Returns π for fisheyes without a fold and for pinhole,
+// which is culled by depth instead.
 pub fn max_render_theta(model: &CameraModel) -> f64 {
     match model {
-        Pinhole | RadialTangential8(_) => PI,
+        Pinhole => PI,
         KannalaBrandt4(p) => kb4_fold_theta(p),
+        RadialTangential8(p) => rt8_fold_radius(p).atan(),
         ThinPrismFisheye(p) => kb4_fold_theta(&p.kb4),
     }
 }
 
 // First θ ∈ (0, π] where d'(θ) reaches zero, or π if d stays increasing.
-// Coarse scan for the first sign change of d', then bisection on that step.
 fn kb4_fold_theta(p: &KannalaBrandt4Params) -> f64 {
+    first_fold(PI, |theta| kb4_dd_dtheta(theta, p) > 0.0)
+}
+
+// First angle in (0, max] where `rising` stops holding, or `max` if it never does.
+// Coarse scan for the first change, then bisection on that step.
+fn first_fold(max: f64, rising: impl Fn(f64) -> bool) -> f64 {
     const STEPS: usize = 128;
-    let step = PI / STEPS as f64;
+    let step = max / STEPS as f64;
 
     let mut lo = 0.0;
-    let mut hi = PI;
+    let mut hi = max;
     let mut found = false;
     for i in 1..=STEPS {
         let theta = i as f64 * step;
-        if kb4_dd_dtheta(theta, p) <= 0.0 {
+        if !rising(theta) {
             hi = theta;
             found = true;
             break;
@@ -189,12 +193,12 @@ fn kb4_fold_theta(p: &KannalaBrandt4Params) -> f64 {
         lo = theta;
     }
     if !found {
-        return PI;
+        return max;
     }
 
     for _ in 0..64 {
         let mid = 0.5 * (lo + hi);
-        if kb4_dd_dtheta(mid, p) > 0.0 {
+        if rising(mid) {
             lo = mid;
         } else {
             hi = mid;
@@ -203,19 +207,19 @@ fn kb4_fold_theta(p: &KannalaBrandt4Params) -> f64 {
             break;
         }
     }
-    0.5 * (lo + hi)
+    // Not the midpoint: past a pole the distortion flips sign.
+    lo
 }
 
-// Solve d(θ) = target on the rising branch θ ∈ [0, fold] via bisection.
-// d is strictly increasing there, so this is the unique physical solution;
-// targets past the fold (larger than the lens can ever produce) clamp to it.
+// Solve d(x) = target on the rising branch x ∈ [0, fold] via bisection. d is
+// strictly increasing there, so this is the unique physical solution; targets
+// past the fold (larger than the lens can ever produce) clamp to it.
 // Newton seeded at the target could settle on the far, folded branch instead.
-fn kb4_invert_d(target: f64, p: &KannalaBrandt4Params) -> f64 {
+fn invert_rising(target: f64, fold: f64, d: impl Fn(f64) -> f64) -> f64 {
     if target <= 0.0 {
         return 0.0;
     }
-    let fold = kb4_fold_theta(p);
-    if target >= kb4_d(fold, p) {
+    if target >= d(fold) {
         return fold;
     }
 
@@ -223,7 +227,7 @@ fn kb4_invert_d(target: f64, p: &KannalaBrandt4Params) -> f64 {
     let mut hi = fold;
     for _ in 0..100 {
         let mid = 0.5 * (lo + hi);
-        if kb4_d(mid, p) < target {
+        if d(mid) < target {
             lo = mid;
         } else {
             hi = mid;
@@ -245,96 +249,67 @@ fn kb4_invert_d(target: f64, p: &KannalaBrandt4Params) -> f64 {
 //
 // So when converting the image edge, continue d past the fold with unit slope
 // (an equidistant lens). Up to the fold the two helpers below are exactly
-// `kb4_d` and `kb4_invert_d`. Past it the "fov" is no longer an angle the
+// `d` and `invert_rising`. Past it the "fov" is no longer an angle the
 // lens can see, only a faithful encoding of the focal. Rendering does not
 // change: projection uses the real polynomial, and the angular cull stays
 // capped at `max_render_theta`.
+fn edge_d(x: f64, fold: f64, d: impl Fn(f64) -> f64) -> f64 {
+    if x > fold { d(fold) + (x - fold) } else { d(x) }
+}
+
+// Inverse of `edge_d`.
+fn invert_edge_d(target: f64, fold: f64, d: impl Fn(f64) -> f64) -> f64 {
+    let d_fold = d(fold);
+    if target > d_fold {
+        fold + (target - d_fold)
+    } else {
+        invert_rising(target, fold, d)
+    }
+}
 
 // Distorted normalized radius of the image edge for a half fov of `theta`.
 fn kb4_edge_d(theta: f64, p: &KannalaBrandt4Params) -> f64 {
-    let fold = kb4_fold_theta(p);
-    if theta > fold {
-        kb4_d(fold, p) + (theta - fold)
-    } else {
-        kb4_d(theta, p)
-    }
+    edge_d(theta, kb4_fold_theta(p), |t| kb4_d(t, p))
 }
 
 // Inverse of `kb4_edge_d`: the half fov whose image edge sits at `r_norm`.
 fn kb4_edge_theta(r_norm: f64, p: &KannalaBrandt4Params) -> f64 {
-    let fold = kb4_fold_theta(p);
-    let d_fold = kb4_d(fold, p);
-    if r_norm > d_fold {
-        fold + (r_norm - d_fold)
-    } else {
-        kb4_invert_d(r_norm, p)
-    }
+    invert_edge_d(r_norm, kb4_fold_theta(p), |t| kb4_d(t, p))
 }
 
-// Radial distortion factor for RadTan8: (1 + k1·r² + k2·r⁴ + k3·r⁶) / (1 + k4·r² + k5·r⁴ + k6·r⁶)
+// RadTan8 distorted radius:
+// d(r) = r · (1 + k1·r² + k2·r⁴ + k3·r⁶) / (1 + k4·r² + k5·r⁴ + k6·r⁶)
 #[inline]
-fn rt8_radial(r: f64, p: &RadialTangential8Params) -> f64 {
+fn rt8_d(r: f64, p: &RadialTangential8Params) -> f64 {
+    let (num, den) = rt8_polys(r, p);
+    r * num / den
+}
+
+// Numerator and denominator of the RadTan8 radial factor.
+#[inline]
+fn rt8_polys(r: f64, p: &RadialTangential8Params) -> (f64, f64) {
     let r2 = r * r;
-    let r4 = r2 * r2;
-    let r6 = r4 * r2;
-    let num = 1.0 + p.k1 as f64 * r2 + p.k2 as f64 * r4 + p.k3 as f64 * r6;
-    let den = 1.0 + p.k4 as f64 * r2 + p.k5 as f64 * r4 + p.k6 as f64 * r6;
-    num / den
+    let poly = |a: f32, b: f32, c: f32| 1.0 + r2 * (a as f64 + r2 * (b as f64 + r2 * c as f64));
+    (poly(p.k1, p.k2, p.k3), poly(p.k4, p.k5, p.k6))
 }
 
-// Given the *distorted* normalized radius r_d, recover the undistorted r
-// such that r · radial(r) = r_d. Fixed-point iteration (standard OpenCV approach).
-fn rt8_undistort_radius(r_d: f64, p: &RadialTangential8Params) -> f64 {
-    let mut r = r_d;
-    for _ in 0..30 {
-        let factor = rt8_radial(r, p);
-        if factor.abs() < 1e-12 {
-            break;
-        }
-        let r_new = r_d / factor;
-        if (r_new - r).abs() < 1e-12 {
-            r = r_new;
-            break;
-        }
-        r = r_new;
-    }
-    r
-}
-
-// Undistorted radius r with r · radial(r) = r_d, found by bracketing the first
-// crossing on a coarse scan and bisecting it. Unlike the fixed-point inverse
-// this doesn't diverge where the polynomial is steep. None if the distortion
-// never reaches r_d below r = 16 (the polynomial folds first).
-fn rt8_undistort_corner_radius(r_d: f64, p: &RadialTangential8Params) -> Option<f64> {
-    const R_MAX: f64 = 16.0;
-    const STEPS: usize = 4096;
-    let distort = |r: f64| r * rt8_radial(r, p);
-    let step = R_MAX / STEPS as f64;
-
-    let mut lo = 0.0;
-    let mut hi = None;
-    for i in 1..=STEPS {
-        let r = i as f64 * step;
-        if distort(r) >= r_d {
-            hi = Some(r);
-            break;
-        }
-        lo = r;
-    }
-    let mut hi = hi?;
-
-    for _ in 0..64 {
-        let mid = 0.5 * (lo + hi);
-        if distort(mid) < r_d {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-        if hi - lo < 1e-12 {
-            break;
-        }
-    }
-    Some(0.5 * (lo + hi))
+// Largest undistorted radius up to which d(r) keeps increasing: its first
+// stationary point or pole. Capped at tan(86.4°) = 16, where a perspective
+// projection is long past usable.
+fn rt8_fold_radius(p: &RadialTangential8Params) -> f64 {
+    let rising = |theta: f64| {
+        let r = theta.tan();
+        let r2 = r * r;
+        let (num, den) = rt8_polys(r, p);
+        // r · d/dr of each polynomial.
+        let slope = |a: f32, b: f32, c: f32| {
+            r2 * (2.0 * a as f64 + r2 * (4.0 * b as f64 + r2 * 6.0 * c as f64))
+        };
+        let (dnum, dden) = (slope(p.k1, p.k2, p.k3), slope(p.k4, p.k5, p.k6));
+        // d'(r) · den², which has the sign of d'(r).
+        den > 0.0 && (num + dnum) * den - num * dden > 0.0
+    };
+    first_fold(16f64.atan(), rising).tan()
 }
 
 pub fn calculate_jacobian_clamp_limits(
@@ -373,8 +348,9 @@ pub fn calculate_jacobian_clamp_limits(
             // pinhole limit for a near-pinhole lens (so a tiny distortion no
             // longer loosens the clamp and lets wide-fov splats blow up) while
             // widening it for real barrel distortion.
-            let undistort =
-                |edge: f32| (rt8_undistort_radius((edge as f64).abs(), &p) as f32) * edge.signum();
+            let fold = rt8_fold_radius(&p);
+            let undistort_radius = |r_d: f64| invert_rising(r_d, fold, |r| rt8_d(r, &p)) as f32;
+            let undistort = |edge: f32| undistort_radius((edge as f64).abs()) * edge.signum();
             let edge_pos_x = (1.15 * img_w - cx) / fx;
             let edge_pos_y = (1.15 * img_h - cy) / fy;
             lim_pos_x = undistort(edge_pos_x);
@@ -385,13 +361,12 @@ pub fn calculate_jacobian_clamp_limits(
             lim_neg_y = undistort(edge_neg_y);
 
             // The per-axis box still admits its corner at hypot(lim_x, lim_y),
-            // where the polynomial has left its calibrated range and the
-            // fixed-point inverse diverges; splats there got Jacobians orders
-            // of magnitude too large. Cap the radius at the undistorted radius
-            // of the same-margin image corner instead.
+            // where the polynomial has left its calibrated range; splats there
+            // got Jacobians orders of magnitude too large. Cap the radius at
+            // the undistorted radius of the same-margin image corner instead.
             let corner_d = (edge_pos_x.abs().max(edge_neg_x.abs()) as f64)
                 .hypot(edge_pos_y.abs().max(edge_neg_y.abs()) as f64);
-            lim_r = rt8_undistort_corner_radius(corner_d, &p).map_or(f32::MAX, |r| r as f32);
+            lim_r = undistort_radius(corner_d);
         }
         // Fisheye models project the full hemisphere without the perspective
         // singularity, so their Jacobians aren't clamped (their kernels ignore
@@ -412,6 +387,10 @@ pub fn calculate_jacobian_clamp_limits(
 mod tests {
     use super::*;
     use crate::kernels::camera_model::thin_prism_fisheye::ThinPrismFisheyeParams;
+
+    fn kb4_invert_d(target: f64, p: &KannalaBrandt4Params) -> f64 {
+        invert_rising(target, kb4_fold_theta(p), |theta| kb4_d(theta, p))
+    }
 
     // Near-rectilinear phone ultrawide fit: d(θ) tracks tan(θ) inside the
     // image, peaks at 65° and goes negative past 80°. The Newton solver seeded
@@ -567,7 +546,7 @@ mod tests {
         // lim_r is the undistorted radius of the same-margin image corner.
         let corner_d = ((1.15 * 1920.0 - 960.0) / 800.0f64).hypot((1.15 * 1080.0 - 540.0) / 800.0);
         let lim_r = limits.lim_r as f64;
-        assert!((lim_r * rt8_radial(lim_r, &p) - corner_d).abs() < 1e-5);
+        assert!((rt8_d(lim_r, &p) - corner_d).abs() < 1e-5);
         // ... and tighter than the box corner it is meant to cut off.
         let box_corner = limits.lim_pos_x.hypot(limits.lim_pos_y);
         assert!(
@@ -580,9 +559,8 @@ mod tests {
     }
 
     #[test]
-    fn rt8_radial_cap_is_unbounded_when_the_polynomial_folds() {
-        // Strong barrel: r·radial(r) peaks below the corner radius, so there
-        // is no crossing and the cap must not engage.
+    fn rt8_radial_cap_stops_at_the_fold() {
+        // Strong barrel: d(r) peaks below the corner radius, at 1/√(-3·k1).
         let p = RadialTangential8Params {
             k1: -0.5,
             ..Default::default()
@@ -595,8 +573,10 @@ mod tests {
             cy: 540.0,
         };
         let limits = calculate_jacobian_clamp_limits(img, pinhole, RadialTangential8(p));
-        assert_eq!(limits.lim_r, f32::MAX);
-        assert_eq!(rt8_undistort_corner_radius(10.0, &p), None);
+        let fold = (1.0f64 / 1.5).sqrt();
+        assert!((rt8_fold_radius(&p) - fold).abs() < 1e-9);
+        assert!((limits.lim_r as f64 - fold).abs() < 1e-6);
+        assert!((max_render_theta(&RadialTangential8(p)) - fold.atan()).abs() < 1e-9);
 
         // Other models leave the field unused.
         for model in [Pinhole, KannalaBrandt4(ULTRAWIDE)] {
@@ -605,6 +585,39 @@ mod tests {
                 f32::MAX
             );
         }
+    }
+
+    #[test]
+    fn rt8_focal_roundtrips_past_the_fold() {
+        let model = RadialTangential8(RadialTangential8Params {
+            k1: -0.2,
+            ..Default::default()
+        });
+        for focal in [500.0, 860.0, 1000.0, 1150.0, 2000.0] {
+            let back = fov_to_focal(focal_to_fov(focal, 1920, &model), 1920, &model);
+            assert!((back - focal).abs() < 1e-6, "{focal} came back as {back}");
+        }
+    }
+
+    #[test]
+    fn rt8_folds_at_a_pole() {
+        // The denominator hits zero at r = 1; d(r) rises all the way there.
+        let p = RadialTangential8Params {
+            k4: -1.0,
+            ..Default::default()
+        };
+        assert!((rt8_fold_radius(&p) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn nan_distortion_is_not_a_valid_camera() {
+        let model = RadialTangential8(RadialTangential8Params {
+            k1: f32::NAN,
+            ..Default::default()
+        });
+        let fov = focal_to_fov(500.0, 960, &model);
+        let (pos, rot) = (glam::Vec3::ZERO, glam::Quat::IDENTITY);
+        assert!(!Camera::new(pos, rot, fov, fov, glam::vec2(0.5, 0.5), model).is_valid());
     }
 
     #[test]
