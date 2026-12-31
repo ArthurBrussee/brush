@@ -32,6 +32,9 @@ struct JsonScene {
 
     /// Nerfstudio camera model: `"PINHOLE"`, `"OPENCV"`, `"OPENCV_FISHEYE"`, or unset (pinhole).
     camera_model: Option<String>,
+    /// instant-ngp writes this instead of a `camera_model`.
+    #[serde(default)]
+    is_fisheye: bool,
     // Nerfstudio doesn't mention this in their format? But fine to include really.
     ply_file_path: Option<String>,
 
@@ -48,7 +51,7 @@ struct JsonScene {
     k1: Option<f64>,
     /// Second radial distortion parameter used by `OPENCV`/`OPENCV_FISHEYE`
     k2: Option<f64>,
-    /// Third radial distortion parameter used by `OPENCV_FISHEYE`
+    /// Third radial distortion parameter used by `OPENCV`/`OPENCV_FISHEYE`
     k3: Option<f64>,
     /// Fourth radial distortion parameter used by `OPENCV_FISHEYE`
     k4: Option<f64>,
@@ -88,7 +91,7 @@ struct FrameData {
     k1: Option<f64>,
     /// Second radial distortion parameter used by `OPENCV`/`OPENCV_FISHEYE`
     k2: Option<f64>,
-    /// Third radial distortion parameter used by `OPENCV_FISHEYE`
+    /// Third radial distortion parameter used by `OPENCV`/`OPENCV_FISHEYE`
     k3: Option<f64>,
     /// Fourth radial distortion parameter used by `OPENCV_FISHEYE`
     k4: Option<f64>,
@@ -114,12 +117,14 @@ fn resolve_camera_model(
 ) -> Result<CameraModel, FormatError> {
     let f = |o: Option<f64>| o.unwrap_or(0.0) as f32;
     match model_name {
-        None | Some("PERSPECTIVE" | "perspective" | "PINHOLE" | "SIMPLE_PINHOLE") => Ok(Pinhole),
-        Some("OPENCV" | "opencv" | "RADIAL" | "SIMPLE_RADIAL") => {
+        Some("PERSPECTIVE" | "perspective" | "PINHOLE" | "SIMPLE_PINHOLE") => Ok(Pinhole),
+        None if [k1, k2, k3, p1, p2].iter().all(|v| f(*v) == 0.0) => Ok(Pinhole),
+        // Like nerfstudio, a file without a model still gets its distortion.
+        None | Some("OPENCV" | "opencv" | "RADIAL" | "SIMPLE_RADIAL") => {
             Ok(RadialTangential8(RadialTangential8Params {
                 k1: f(k1),
                 k2: f(k2),
-                k3: 0.0,
+                k3: f(k3),
                 k4: 0.0,
                 k5: 0.0,
                 k6: 0.0,
@@ -209,7 +214,8 @@ async fn read_transforms_file(
             frame
                 .camera_model
                 .as_deref()
-                .or(scene.camera_model.as_deref()),
+                .or(scene.camera_model.as_deref())
+                .or(scene.is_fisheye.then_some("OPENCV_FISHEYE")),
             frame.k1.or(scene.k1),
             frame.k2.or(scene.k2),
             frame.k3.or(scene.k3),
@@ -218,17 +224,24 @@ async fn read_transforms_file(
             frame.p2.or(scene.p2),
         )?;
 
-        let fovx = frame
-            .camera_angle_x
-            .or(frame.fl_x.map(|fx| focal_to_fov(fx, w, &camera_model)))
-            .or(scene.camera_angle_x)
-            .or(scene.fl_x.map(|fx| focal_to_fov(fx, w, &camera_model)));
+        // `camera_angle_*` is by convention `2 atan(size / 2f)` whatever the
+        // distortion. That can't describe a fisheye past 180°, so there it is
+        // taken as what the lens sees, and an explicit focal wins over it.
+        let from_focal = |fl: f64, pixels| focal_to_fov(fl, pixels, &camera_model);
+        let from_angle = |angle: f64, pixels| match camera_model {
+            KannalaBrandt4(_) => angle,
+            _ => from_focal(fov_to_focal(angle, pixels, &Pinhole), pixels),
+        };
 
-        let fovy = frame
-            .camera_angle_y
-            .or(frame.fl_y.map(|fy| focal_to_fov(fy, h, &camera_model)))
-            .or(scene.camera_angle_y)
-            .or(scene.fl_y.map(|fy| focal_to_fov(fy, h, &camera_model)));
+        let fovx = (frame.fl_x.map(|fx| from_focal(fx, w)))
+            .or(frame.camera_angle_x.map(|a| from_angle(a, w)))
+            .or(scene.fl_x.map(|fx| from_focal(fx, w)))
+            .or(scene.camera_angle_x.map(|a| from_angle(a, w)));
+
+        let fovy = (frame.fl_y.map(|fy| from_focal(fy, h)))
+            .or(frame.camera_angle_y.map(|a| from_angle(a, h)))
+            .or(scene.fl_y.map(|fy| from_focal(fy, h)))
+            .or(scene.camera_angle_y.map(|a| from_angle(a, h)));
 
         let (fovx, fovy) = match (fovx, fovy) {
             (None, None) => Err(FormatError::InvalidCamera(
@@ -424,6 +437,20 @@ mod tests {
         ]
     }"#;
 
+    fn test_config() -> LoadDatasetConfig {
+        LoadDatasetConfig {
+            max_frames: None,
+            max_resolution: 1920,
+            eval_split_every: None,
+            subsample_frames: None,
+            subsample_points: None,
+            alpha_mode: None,
+            invert_masks: false,
+            units_per_meter: 1.0,
+            max_scene_batch_cache_size: 0,
+        }
+    }
+
     #[tokio::test]
     async fn loads_extensionless_frames_as_png() {
         let dir = tempfile::tempdir().unwrap();
@@ -439,18 +466,7 @@ mod tests {
             .unwrap();
 
         let vfs = Arc::new(BrushVfs::from_path(dir).await.unwrap());
-        let config = LoadDatasetConfig {
-            max_frames: None,
-            max_resolution: 1920,
-            eval_split_every: None,
-            subsample_frames: None,
-            subsample_points: None,
-            alpha_mode: None,
-            invert_masks: false,
-            units_per_meter: 1.0,
-            max_scene_batch_cache_size: 0,
-        };
-        let result = read_dataset(vfs, &config)
+        let result = read_dataset(vfs, &test_config())
             .await
             .expect("transforms.json should be detected")
             .expect("dataset should load");
@@ -491,5 +507,61 @@ mod tests {
             );
         }
         assert!(resolve("EQUIRECTANGULAR").is_err());
+    }
+
+    #[tokio::test]
+    async fn loads_the_lens_as_written() {
+        // Scene intrinsics for a 960x540 image, all with a focal of 500.
+        // The first two are what instant-ngp's colmap2nerf.py writes: the angle
+        // is `2 atan(size / 2f)` even for a fisheye, and there is no model.
+        let angle = 2.0 * (960.0f64 / (2.0 * 500.0)).atan();
+        let cases = [
+            (
+                format!(
+                    r#""camera_angle_x": {angle}, "fl_x": 500, "k1": -0.1, "is_fisheye": false"#
+                ),
+                RadialTangential8(RadialTangential8Params {
+                    k1: -0.1,
+                    ..Default::default()
+                }),
+            ),
+            (
+                format!(
+                    r#""camera_angle_x": {angle}, "fl_x": 500, "k1": 0.05, "is_fisheye": true"#
+                ),
+                KannalaBrandt4(KannalaBrandt4Params {
+                    k1: 0.05,
+                    ..Default::default()
+                }),
+            ),
+            (
+                format!(r#""camera_angle_x": {angle}, "camera_model": "OPENCV", "k3": -0.01"#),
+                RadialTangential8(RadialTangential8Params {
+                    k3: -0.01,
+                    ..Default::default()
+                }),
+            ),
+            (format!(r#""camera_angle_x": {angle}, "k1": 0"#), Pinhole),
+        ];
+        for (intrinsics, model) in cases {
+            let json = TRANSFORMS.replace(
+                r#""camera_angle_x": 0.6911112070083618"#,
+                &format!(r#""w": 960, "h": 540, {intrinsics}"#),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("train")).unwrap();
+            std::fs::write(dir.path().join("train/r_0.png"), []).unwrap();
+            std::fs::write(dir.path().join("transforms.json"), json).unwrap();
+            let vfs = Arc::new(BrushVfs::from_path(dir.path()).await.unwrap());
+            let result = read_dataset(vfs, &test_config()).await.unwrap().unwrap();
+
+            let camera = result.dataset.train.views[0].camera;
+            assert_eq!(camera.camera_model, model, "{intrinsics}");
+            let focal = camera.focal(glam::uvec2(960, 540));
+            assert!(
+                focal.abs_diff_eq(glam::Vec2::splat(500.0), 1e-2),
+                "{intrinsics}: focal {focal}"
+            );
+        }
     }
 }
