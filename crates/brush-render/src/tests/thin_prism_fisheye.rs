@@ -2,7 +2,7 @@ use crate::kernels::camera_model::kannala_brandt_4::KannalaBrandt4Params;
 use crate::kernels::camera_model::pinhole::PinholeParams;
 use crate::kernels::camera_model::thin_prism_fisheye::*;
 use brush_cube::{
-    CubeDevice, MainBackendBase, Sym2, Sym3, Vec2, Vec3A, create_tensor, create_tensor_from_slice,
+    MainBackendBase, Sym2, Sym3, Vec2, Vec3A, create_tensor, create_tensor_from_slice,
 };
 use burn::backend::ops::FloatTensorOps;
 use burn::cubecl::{self, CubeDim, calculate_cube_count_elemwise, prelude::*};
@@ -125,7 +125,7 @@ fn reference(p: [f64; 3], m: ThinPrismFisheyeParams) -> Vec<f64> {
 
 #[wasm_bindgen_test(unsupported = tokio::test)]
 async fn thin_prism_fisheye_matches_colmap_and_numerical_gradients() {
-    let device = CubeDevice::Wgpu(brush_cube::test_helpers::test_device().await);
+    let device = brush_cube::test_helpers::test_device().await;
     let client = device.client();
     let points = [
         [0.0f32, 0.0, 1.0],

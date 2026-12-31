@@ -15,6 +15,7 @@ use burn::cubecl;
 use burn::cubecl::cube;
 use burn::cubecl::prelude::*;
 use burn::cubecl::std::FastDivmod;
+use burn::cubecl::std::tensor::layout::linear::LinearViewMut;
 
 use super::helpers::{
     ALPHA_CUTOFF_MID, PROJECTED_LANES, PROJECTED_LANES_USIZE, TILE_SIZE, TILE_WIDTH,
@@ -26,7 +27,7 @@ use super::types::{RasterizeUniforms, Sym2};
 #[allow(clippy::too_many_arguments)]
 pub fn rasterize_kernel(
     compact_gid_from_isect: &Tensor<u32>,
-    tile_offsets: &mut Tensor<u32>,
+    tile_offsets: &mut LinearViewMut<'_, u32>,
     projected: &Tensor<f32>,
     out_img_packed: &mut Tensor<u32>,
     out_img_f32: &mut Tensor<f32>,
@@ -59,8 +60,8 @@ pub fn rasterize_kernel(
 
     let local_idx = UNIT_POS;
     if local_idx == 0u32 {
-        range[0] = tile_offsets[(tile_id * 2u32) as usize];
-        range[1] = tile_offsets[(tile_id * 2u32 + 1u32) as usize];
+        range[0] = tile_offsets.read((tile_id * 2u32) as usize);
+        range[1] = tile_offsets.read((tile_id * 2u32 + 1u32) as usize);
         Atomic::store(&num_done_atomic[0], 0u32);
     }
 
@@ -184,7 +185,10 @@ pub fn rasterize_kernel(
         Atomic::fetch_max(&max_useful_isect[0], last_useful_isect);
         sync_cube();
         if local_idx == 0u32 {
-            tile_offsets[(tile_id * 2u32 + 1u32) as usize] = Atomic::load(&max_useful_isect[0]);
+            tile_offsets.write(
+                (tile_id * 2u32 + 1u32) as usize,
+                Atomic::load(&max_useful_isect[0]),
+            );
         }
     }
 }

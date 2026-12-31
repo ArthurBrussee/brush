@@ -21,7 +21,6 @@ use burn::cubecl::CubeDim;
 use burn::cubecl::calculate_cube_count_elemwise;
 use burn::tensor::{DType, FloatDType, IntDType};
 use burn_cubecl::CubeBackend;
-use burn_cubecl::kernel::into_contiguous;
 use glam::{Vec3, uvec2};
 use kernels::types::RasterizeUniformsLaunch;
 use std::f32::consts::PI;
@@ -57,11 +56,6 @@ impl SplatOps for CubeBackend {
         );
         let bwd_info = pass.bwd_info();
         let smooth_cutoff = pass.smooth_cutoff();
-
-        let transforms = into_contiguous(transforms);
-        let sh_coeffs = into_contiguous(sh_coeffs);
-        let raw_opacities = into_contiguous(raw_opacities);
-        let min_scale = into_contiguous(min_scale);
 
         DimCheck::new()
             .check_dims("transforms", &transforms, &["D".into(), 10.into()])
@@ -136,9 +130,9 @@ impl SplatOps for CubeBackend {
                 &client,
                 calculate_cube_count_elemwise(&client, total_splats, cube_dim),
                 cube_dim,
-                transforms.clone().into_tensor_arg(),
-                raw_opacities.clone().into_tensor_arg(),
-                min_scale.clone().into_tensor_arg(),
+                transforms.clone().into_linear_view(),
+                raw_opacities.clone().into_linear_view(),
+                min_scale.clone().into_linear_view(),
                 global_from_presort_gid.clone().into_tensor_arg(),
                 compact_from_global.clone().into_tensor_arg(),
                 opacities.clone().into_tensor_arg(),
@@ -196,7 +190,11 @@ impl SplatOps for CubeBackend {
         let tile_bounds: glam::UVec2 = project_uniforms.tile_bounds.into();
         let num_visible_sz = (num_visible as usize).max(1);
 
-        let global_from_compact_gid = {
+        let global_from_compact_gid = if num_visible == 0 {
+            // The one padding slot was never written, and CUDA doesn't zero
+            // new buffers, so the gather below would use garbage as an index.
+            Self::int_zeros([1].into(), &device, IntDType::U32)
+        } else {
             let depths = Self::float_slice(depths, &[(0..num_visible_sz).into()]);
             let global_from_presort_gid =
                 Self::int_slice(global_from_presort_gid, &[(0..num_visible_sz).into()]);
@@ -219,10 +217,10 @@ impl SplatOps for CubeBackend {
                 &client,
                 calculate_cube_count_elemwise(&client, num_visible as usize, cube_dim),
                 cube_dim,
-                transforms.into_tensor_arg(),
-                sh_coeffs.into_tensor_arg(),
-                raw_opacities.into_tensor_arg(),
-                min_scale.into_tensor_arg(),
+                transforms.into_linear_view(),
+                sh_coeffs.into_linear_view(),
+                raw_opacities.into_linear_view(),
+                min_scale.into_linear_view(),
                 global_from_compact_gid.clone().into_tensor_arg(),
                 compact_from_global.clone().into_tensor_arg(),
                 projected_splats.clone().into_tensor_arg(),
@@ -274,7 +272,7 @@ impl SplatOps for CubeBackend {
                 num_intersections,
                 num_tiles,
                 tile_id_from_isect.into_tensor_arg(),
-                tile_offsets.clone().into_tensor_arg(),
+                tile_offsets.clone().into_linear_view(),
             );
         });
         let out_dim = if bwd_info { 4 } else { 1 };
@@ -317,7 +315,7 @@ impl SplatOps for CubeBackend {
                 ),
                 cube_dim,
                 compact_gid_from_isect.clone().into_tensor_arg(),
-                tile_offsets.clone().into_tensor_arg(),
+                tile_offsets.clone().into_linear_view(),
                 projected_splats.clone().into_tensor_arg(),
                 out_packed_arg.into_tensor_arg(),
                 out_f32_arg.into_tensor_arg(),

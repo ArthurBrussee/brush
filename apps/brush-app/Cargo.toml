@@ -19,6 +19,8 @@ path = "src/bin.rs"
 [features]
 tracy = ["dep:tracing-subscriber", "dep:tracing-tracy"]
 debug-validation = ["brush-render/debug-validation", "brush-process/debug-validation"]
+# Train on cubecl's CUDA runtime; the viewer stays on wgpu.
+cuda = ["brush-process/cuda"]
 
 [dependencies]
 # Brush deps.

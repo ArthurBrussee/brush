@@ -12,7 +12,6 @@ use burn::cubecl::features::AtomicUsage;
 use burn::cubecl::ir::{ElemType, FloatKind, Type};
 use burn::tensor::{DType, FloatDType};
 use burn_cubecl::CubeBackend;
-use burn_cubecl::kernel::into_contiguous;
 use glam::{Vec3, uvec2};
 
 use crate::bwd::burn_glue::{SplatBwdOps, SplatGrads};
@@ -32,7 +31,6 @@ impl SplatBwdOps for CubeBackend {
     ) -> FloatTensor<Self> {
         let _span = tracing::trace_span!("rasterize_bwd").entered();
 
-        let v_output = into_contiguous(v_output);
         let device = out_img.device.clone();
         let num_visible = projected_splats.shape()[0];
         let client = projected_splats.client.clone();
@@ -71,10 +69,10 @@ impl SplatBwdOps for CubeBackend {
                     cube_count,
                     cube_dim,
                     compact_gid_from_isect.into_tensor_arg(),
-                    tile_offsets.into_tensor_arg(),
+                    tile_offsets.into_linear_view(),
                     projected_splats.into_tensor_arg(),
                     out_img.into_tensor_arg(),
-                    v_output.into_tensor_arg(),
+                    v_output.into_linear_view(),
                     v_combined.clone().into_tensor_arg(),
                     uniforms,
                     smooth_cutoff,
@@ -85,10 +83,10 @@ impl SplatBwdOps for CubeBackend {
                     cube_count,
                     cube_dim,
                     compact_gid_from_isect.into_tensor_arg(),
-                    tile_offsets.into_tensor_arg(),
+                    tile_offsets.into_linear_view(),
                     projected_splats.into_tensor_arg(),
                     out_img.into_tensor_arg(),
-                    v_output.into_tensor_arg(),
+                    v_output.into_linear_view(),
                     v_combined.clone().into_tensor_arg(),
                     uniforms,
                     smooth_cutoff,
@@ -115,11 +113,6 @@ impl SplatBwdOps for CubeBackend {
 
         // The screen-area regulariser only acts in this backward kernel, so we
         // stamp the weight onto the uniforms here rather than in the forward.
-        let transforms = into_contiguous(transforms);
-        let sh_coeffs = into_contiguous(sh_coeffs);
-        let raw_opac = into_contiguous(raw_opac);
-        let min_scale = into_contiguous(min_scale);
-
         let device = transforms.device.clone();
         let client = transforms.client.clone();
 
@@ -142,12 +135,12 @@ impl SplatBwdOps for CubeBackend {
                 &client,
                 calculate_cube_count_elemwise(&client, rows, cube_dim),
                 cube_dim,
-                transforms.into_tensor_arg(),
-                sh_coeffs.into_tensor_arg(),
-                raw_opac.into_tensor_arg(),
-                min_scale.into_tensor_arg(),
+                transforms.into_linear_view(),
+                sh_coeffs.into_linear_view(),
+                raw_opac.into_linear_view(),
+                min_scale.into_linear_view(),
                 global_from_compact_gid.into_tensor_arg(),
-                v_combined.into_tensor_arg(),
+                v_combined.into_linear_view(),
                 v_transforms.clone().into_tensor_arg(),
                 v_coeffs.clone().into_tensor_arg(),
                 v_raw_opac.clone().into_tensor_arg(),

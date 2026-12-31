@@ -7,10 +7,13 @@ pub mod train_stream;
 pub use brush_vfs::DataSource;
 pub type ProcessDevice = burn::tensor::Device;
 
-/// On macOS, the native Metal runtime if the GPU supports it, else wgpu.
-/// Everywhere else, wgpu.
+/// CUDA in a build with the `cuda` feature (see `brush_cube::default_device`).
+/// Otherwise the native Metal runtime on macOS if the GPU supports it, and
+/// wgpu everywhere else.
 pub fn default_device() -> ProcessDevice {
-    if cfg!(target_os = "macos") {
+    if cfg!(feature = "cuda") {
+        brush_cube::default_device()
+    } else if cfg!(target_os = "macos") {
         burn::cubecl::Device::default().into()
     } else {
         WgpuDevice::default().into()

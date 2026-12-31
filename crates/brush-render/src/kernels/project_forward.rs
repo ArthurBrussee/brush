@@ -14,15 +14,16 @@ use crate::kernels::camera_model::{CameraModel, project};
 use burn::cubecl;
 use burn::cubecl::cube;
 use burn::cubecl::prelude::*;
+use burn::cubecl::std::tensor::layout::linear::LinearView;
 
 pub const WG_SIZE: u32 = 256;
 
 #[cube(launch)]
 #[allow(clippy::too_many_arguments)]
 pub fn project_forward_kernel(
-    transforms: &Tensor<f32>,
-    raw_opacities: &Tensor<f32>,
-    min_scale: &Tensor<f32>,
+    transforms: &LinearView<'_, f32>,
+    raw_opacities: &LinearView<'_, f32>,
+    min_scale: &LinearView<'_, f32>,
     global_from_compact_gid: &mut Tensor<u32>,
     compact_from_global: &mut Tensor<u32>,
     opacities: &mut Tensor<f32>,
@@ -84,7 +85,7 @@ pub fn project_forward_kernel(
         terminate!();
     }
 
-    let raw_opac = raw_opacities[global_gid as usize];
+    let raw_opac = raw_opacities.read(global_gid as usize);
     if !is_finite_f32(raw_opac) {
         terminate!();
     }

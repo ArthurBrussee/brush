@@ -11,6 +11,7 @@ use brush_cube::{Vec2, is_finite_f32, sigmoid};
 use burn::cubecl;
 use burn::cubecl::cube;
 use burn::cubecl::prelude::*;
+use burn::cubecl::std::tensor::layout::linear::LinearView;
 
 pub const WG_SIZE: u32 = 256;
 
@@ -124,12 +125,12 @@ fn write_zero_row(
 #[cube(launch)]
 #[allow(clippy::too_many_arguments)]
 pub fn project_backwards_kernel(
-    transforms: &Tensor<f32>,
-    sh_coeffs: &Tensor<f32>,
-    raw_opac: &Tensor<f32>,
-    min_scale: &Tensor<f32>,
+    transforms: &LinearView<'_, f32>,
+    sh_coeffs: &LinearView<'_, f32>,
+    raw_opac: &LinearView<'_, f32>,
+    min_scale: &LinearView<'_, f32>,
     global_from_compact_gid: &Tensor<u32>,
-    v_rasterize_grads: &Tensor<f32>,
+    v_rasterize_grads: &LinearView<'_, f32>,
     v_transforms: &mut Tensor<f32>,
     v_coeffs: &mut Tensor<f32>,
     v_raw_opac: &mut Tensor<f32>,
@@ -161,16 +162,16 @@ pub fn project_backwards_kernel(
     // Read upstream rasterize grads first. rasterize_bwd only writes for
     // splats that contributed to a pixel; the rest write their zero row.
     let rg_base = (compact_gid * 10u32) as usize;
-    let v_mean2d_x = v_rasterize_grads[rg_base];
-    let v_mean2d_y = v_rasterize_grads[rg_base + 1];
-    let v_conics_x = v_rasterize_grads[rg_base + 2];
-    let v_conics_y = v_rasterize_grads[rg_base + 3];
-    let v_conics_z = v_rasterize_grads[rg_base + 4];
-    let v_color_r = v_rasterize_grads[rg_base + 5];
-    let v_color_g = v_rasterize_grads[rg_base + 6];
-    let v_color_b = v_rasterize_grads[rg_base + 7];
-    let v_alpha_in = v_rasterize_grads[rg_base + 8];
-    let v_refine_in = v_rasterize_grads[rg_base + 9];
+    let v_mean2d_x = v_rasterize_grads.read(rg_base);
+    let v_mean2d_y = v_rasterize_grads.read(rg_base + 1);
+    let v_conics_x = v_rasterize_grads.read(rg_base + 2);
+    let v_conics_y = v_rasterize_grads.read(rg_base + 3);
+    let v_conics_z = v_rasterize_grads.read(rg_base + 4);
+    let v_color_r = v_rasterize_grads.read(rg_base + 5);
+    let v_color_g = v_rasterize_grads.read(rg_base + 6);
+    let v_color_b = v_rasterize_grads.read(rg_base + 7);
+    let v_alpha_in = v_rasterize_grads.read(rg_base + 8);
+    let v_refine_in = v_rasterize_grads.read(rg_base + 9);
 
     let any_grad = v_mean2d_x != 0.0f32
         || v_mean2d_y != 0.0f32
@@ -199,16 +200,16 @@ pub fn project_backwards_kernel(
 
     let tbase = (global_gid * 10u32) as usize;
     let mean = Vec3A::new(
-        transforms[tbase],
-        transforms[tbase + 1],
-        transforms[tbase + 2],
+        transforms.read(tbase),
+        transforms.read(tbase + 1),
+        transforms.read(tbase + 2),
     );
     let scale_raw = read_scale(transforms, tbase, u.log_scale_offset);
     let quat_unorm = read_quat_unorm(transforms, tbase);
     let quat = quat_unorm.normalize();
 
     // Mip-Splatting floor, matching the forward.
-    let opac_sig = sigmoid(raw_opac[global_gid as usize]);
+    let opac_sig = sigmoid(raw_opac.read(global_gid as usize));
     let floor = apply_scale_floor(scale_raw, opac_sig, min_scale, global_gid, has_min_scale);
     let scale = floor.scale;
     let ratio_sq = floor.ratio_sq;

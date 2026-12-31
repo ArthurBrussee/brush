@@ -5,6 +5,7 @@
 #![allow(clippy::missing_assert_message)]
 
 use brush_dataset::scene::SceneBatch;
+use brush_loss::{ImageLossConfig, image_loss};
 use brush_render::bwd::render_splats;
 use brush_render::{
     AlphaMode,
@@ -15,7 +16,7 @@ use brush_render::{
 };
 use brush_train::{config::TrainConfig, train::SplatTrainer};
 use burn::module::Module;
-use burn::tensor::{Device, TensorData};
+use burn::tensor::{Device, Int, Tensor, TensorData};
 use glam::{Quat, Vec3};
 use rand::{RngExt, SeedableRng};
 use wasm_bindgen_test::wasm_bindgen_test;
@@ -483,4 +484,82 @@ async fn growth_waits_for_start_iter() {
     }
     let (_, after) = trainer.refine(2500, splats).await;
     assert_eq!(after.num_split_high_grad, 0);
+}
+
+/// The same values with the first two dims stored in swapped order.
+async fn swap_storage<const D: usize>(t: Tensor<D>) -> Tensor<D> {
+    let device = t.device();
+    let swapped = t.swap_dims(0, 1).into_data_async().await.expect("readback");
+    Tensor::from_data(swapped, &device).swap_dims(0, 1)
+}
+
+/// The kernels read burn's tensors through their layout, so a step on
+/// transposed (non-contiguous) inputs must match one on contiguous inputs.
+#[wasm_bindgen_test(unsupported = tokio::test)]
+async fn non_contiguous_inputs_match_contiguous() {
+    let device =
+        burn::tensor::Device::from(brush_cube::test_helpers::test_device().await).autodiff();
+    let img_size = glam::uvec2(56, 40);
+    let camera = Camera::new(
+        Vec3::new(0.0, 0.0, -8.0),
+        Quat::IDENTITY,
+        0.8,
+        0.6,
+        glam::vec2(0.5, 0.5),
+        Pinhole,
+    );
+    let cfg = ImageLossConfig {
+        l1_weight: 0.8,
+        ssim_weight: 0.2,
+        composite_bg: None,
+        mask: false,
+        alpha_weight: 0.1,
+    };
+    let contiguous = generate_test_splats(&device, 200).with_sh_degree(1);
+
+    let mut results = vec![];
+    for swap in [false, true] {
+        let mut splats = contiguous.clone();
+        let gt = generate_test_batch((img_size.x, img_size.y)).img_packed;
+        let mut gt = Tensor::<2, Int>::from_data(gt, &device);
+        if swap {
+            let transforms = swap_storage(splats.transforms.val().detach()).await;
+            let sh_coeffs = swap_storage(splats.sh_coeffs.val().detach()).await;
+            splats.transforms = splats.transforms.map(|_| transforms);
+            splats.sh_coeffs = splats.sh_coeffs.map(|_| sh_coeffs);
+        }
+        let splats = splats.train();
+        let mut img = render_splats(splats.clone(), &camera, img_size, Vec3::ZERO)
+            .await
+            .img;
+        if swap {
+            // The loss is symmetric in x and y, so transposing both images
+            // only changes the layout it reads, and that of its gradient.
+            img = img.swap_dims(0, 1);
+            gt = gt.swap_dims(0, 1);
+        }
+        let loss = image_loss(img, gt, cfg);
+        let grads = loss.backward();
+        let mut out = vec![];
+        for t in [
+            loss.inner(),
+            splats.transforms.grad(&grads).unwrap().flatten(0, 1),
+            splats.sh_coeffs.grad(&grads).unwrap().flatten(0, 2),
+        ] {
+            let data = t.into_data_async().await.expect("readback");
+            out.push(data.try_into_vec::<f32>().unwrap());
+        }
+        results.push(out);
+    }
+
+    for (name, (a, b)) in ["loss", "transforms", "sh_coeffs"]
+        .iter()
+        .zip(results[0].iter().zip(&results[1]))
+    {
+        let max = a.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(max > 0.0, "{name} is all zero");
+        for (i, (a, b)) in a.iter().zip(b).enumerate() {
+            assert!((a - b).abs() <= max * 1e-3, "{name}[{i}]: {a} vs {b}");
+        }
+    }
 }

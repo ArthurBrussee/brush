@@ -7,8 +7,7 @@
 #![cfg(not(target_family = "wasm"))]
 
 use brush_cube::{
-    CubeDevice, MainBackendBase, Vec3A, create_tensor, create_tensor_from_slice,
-    test_helpers::test_device,
+    MainBackendBase, Vec3A, create_tensor, create_tensor_from_slice, test_helpers::test_device,
 };
 use brush_dataset::{config::LoadDatasetConfig, load_dataset};
 use brush_render::{
@@ -113,7 +112,7 @@ fn project_points(
 
 #[tokio::test]
 async fn projection_matches_colmap() {
-    let device = CubeDevice::Wgpu(test_device().await);
+    let device = test_device().await;
     let client = device.client();
     let mut failures = vec![];
     for case in load_cases().await {

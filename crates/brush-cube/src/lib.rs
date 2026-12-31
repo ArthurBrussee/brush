@@ -26,6 +26,23 @@ pub type MainDevice = burn_wgpu::WgpuDevice;
 pub type MainBackendBase = CubeBackend;
 pub type MainBackend = burn_wgpu::Wgpu;
 
+/// The cubecl device brush computes on unless the caller brings its own.
+///
+/// wgpu, or CUDA in a build with the `cuda` feature. `BRUSH_BACKEND=wgpu`
+/// switches such a build back.
+pub fn default_cube_device() -> CubeDevice {
+    #[cfg(feature = "cuda")]
+    if !std::env::var("BRUSH_BACKEND").is_ok_and(|b| b.eq_ignore_ascii_case("wgpu")) {
+        return CubeDevice::Cuda(Default::default());
+    }
+    CubeDevice::Wgpu(MainDevice::default())
+}
+
+/// [`default_cube_device`] as a burn tensor device.
+pub fn default_device() -> burn::tensor::Device {
+    default_cube_device().into()
+}
+
 use burn::cubecl;
 use burn::cubecl::cube;
 use burn::cubecl::prelude::*;
