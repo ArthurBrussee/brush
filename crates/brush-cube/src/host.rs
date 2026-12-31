@@ -53,28 +53,3 @@ pub fn create_tensor_from_slice<T: Pod>(
         dtype,
     )
 }
-
-/// A zero-filled contiguous tensor, for kernels that index it as a flat array.
-///
-/// burn's own `zeros` pads the rows of rank >= 2 tensors on CUDA. Rank 1 is
-/// never padded, so allocate that and put the shape on afterwards.
-pub fn create_zeros<const D: usize>(
-    shape: [usize; D],
-    device: &CubeDevice,
-    dtype: DType,
-) -> CubeTensor {
-    let num_elements = shape.iter().product();
-    let flat = burn_cubecl::ops::numeric::zeros_client(
-        device.client(),
-        device.clone(),
-        Shape::new([num_elements]),
-        dtype,
-    );
-    CubeTensor::new_contiguous(
-        flat.client,
-        flat.device,
-        Shape::from(shape.to_vec()),
-        flat.handle,
-        dtype,
-    )
-}

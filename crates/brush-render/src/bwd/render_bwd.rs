@@ -1,17 +1,17 @@
 use crate::gaussian_splats::SplatRenderMode;
 use crate::kernels::types::RasterizeUniformsLaunch;
 use crate::sh::sh_coeffs_for_degree;
-use brush_cube::{create_tensor, create_zeros};
+use brush_cube::create_tensor;
 use burn::backend::TensorMetadata;
+use burn::backend::ops::FloatTensorOps;
 use burn::backend::tensor::{FloatTensor, IntTensor};
 use burn::cubecl::CubeCount;
 use burn::cubecl::CubeDim;
 use burn::cubecl::calculate_cube_count_elemwise;
 use burn::cubecl::features::AtomicUsage;
 use burn::cubecl::ir::{ElemType, FloatKind, Type};
-use burn::tensor::DType;
+use burn::tensor::{DType, FloatDType};
 use burn_cubecl::CubeBackend;
-use burn_cubecl::kernel::into_contiguous;
 use glam::{Vec3, uvec2};
 
 use crate::bwd::burn_glue::{SplatBwdOps, SplatGrads};
@@ -31,13 +31,12 @@ impl SplatBwdOps for CubeBackend {
     ) -> FloatTensor<Self> {
         let _span = tracing::trace_span!("rasterize_bwd").entered();
 
-        let v_output = into_contiguous(v_output);
         let device = out_img.device.clone();
         let num_visible = projected_splats.shape()[0];
         let client = projected_splats.client.clone();
 
         // Sparse [num_visible, 10] indexed by compact_gid.
-        let v_combined = create_zeros([num_visible, 10], &device, DType::F32);
+        let v_combined = Self::float_zeros([num_visible, 10].into(), &device, FloatDType::F32);
 
         let tile_bounds = uvec2(
             img_size.x.div_ceil(crate::shaders::helpers::TILE_WIDTH),
@@ -70,10 +69,10 @@ impl SplatBwdOps for CubeBackend {
                     cube_count,
                     cube_dim,
                     compact_gid_from_isect.into_tensor_arg(),
-                    tile_offsets.into_tensor_arg(),
+                    tile_offsets.into_linear_view(),
                     projected_splats.into_tensor_arg(),
                     out_img.into_tensor_arg(),
-                    v_output.into_tensor_arg(),
+                    v_output.into_linear_view(),
                     v_combined.clone().into_tensor_arg(),
                     uniforms,
                     smooth_cutoff,
@@ -84,10 +83,10 @@ impl SplatBwdOps for CubeBackend {
                     cube_count,
                     cube_dim,
                     compact_gid_from_isect.into_tensor_arg(),
-                    tile_offsets.into_tensor_arg(),
+                    tile_offsets.into_linear_view(),
                     projected_splats.into_tensor_arg(),
                     out_img.into_tensor_arg(),
-                    v_output.into_tensor_arg(),
+                    v_output.into_linear_view(),
                     v_combined.clone().into_tensor_arg(),
                     uniforms,
                     smooth_cutoff,
@@ -114,11 +113,6 @@ impl SplatBwdOps for CubeBackend {
 
         // The screen-area regulariser only acts in this backward kernel, so we
         // stamp the weight onto the uniforms here rather than in the forward.
-        let transforms = into_contiguous(transforms);
-        let sh_coeffs = into_contiguous(sh_coeffs);
-        let raw_opac = into_contiguous(raw_opac);
-        let min_scale = into_contiguous(min_scale);
-
         let device = transforms.device.clone();
         let client = transforms.client.clone();
 
@@ -141,12 +135,12 @@ impl SplatBwdOps for CubeBackend {
                 &client,
                 calculate_cube_count_elemwise(&client, rows, cube_dim),
                 cube_dim,
-                transforms.into_tensor_arg(),
-                sh_coeffs.into_tensor_arg(),
-                raw_opac.into_tensor_arg(),
-                min_scale.into_tensor_arg(),
+                transforms.into_linear_view(),
+                sh_coeffs.into_linear_view(),
+                raw_opac.into_linear_view(),
+                min_scale.into_linear_view(),
                 global_from_compact_gid.into_tensor_arg(),
-                v_combined.into_tensor_arg(),
+                v_combined.into_linear_view(),
                 v_transforms.clone().into_tensor_arg(),
                 v_coeffs.clone().into_tensor_arg(),
                 v_raw_opac.clone().into_tensor_arg(),

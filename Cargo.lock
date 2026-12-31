@@ -1183,6 +1183,7 @@ dependencies = [
  "brush-async",
  "brush-cube",
  "brush-dataset",
+ "brush-loss",
  "brush-render",
  "brush-rerun",
  "brush-train",

@@ -32,12 +32,6 @@ impl DimCheck<'_> {
                 "Tensors {name} should be on same device to start with."
             ),
         }
-        assert!(
-            tensor.is_contiguous(),
-            "Tensor {name} must be contiguous {:?}",
-            tensor.shape()
-        );
-
         for (cur_dim, bound) in shape.iter().zip(bounds) {
             match bound {
                 DimBound::Exact(dim) => {

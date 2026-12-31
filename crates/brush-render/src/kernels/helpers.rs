@@ -7,6 +7,7 @@ use burn::cubecl;
 use burn::cubecl::cube;
 use burn::cubecl::prelude::*;
 use burn::cubecl::std::FastDivmod;
+use burn::cubecl::std::tensor::layout::linear::LinearView;
 
 use super::types::{ProjectUniforms, Quat, Splat, Sym2, TileBbox, Vec3A};
 use crate::kernels::camera_model::{CameraModel, calculate_project_jacobian};
@@ -300,17 +301,25 @@ pub fn world_to_cam(mean: Vec3A, u: ProjectUniforms) -> Vec3A {
 }
 
 #[cube]
-pub fn read_mean_viewspace(transforms: &Tensor<f32>, base: usize, u: ProjectUniforms) -> Vec3A {
-    let mean = Vec3A::new(transforms[base], transforms[base + 1], transforms[base + 2]);
+pub fn read_mean_viewspace(
+    transforms: &LinearView<'_, f32>,
+    base: usize,
+    u: ProjectUniforms,
+) -> Vec3A {
+    let mean = Vec3A::new(
+        transforms.read(base),
+        transforms.read(base + 1),
+        transforms.read(base + 2),
+    );
     world_to_cam(mean, u)
 }
 
 #[cube]
-pub fn read_scale(transforms: &Tensor<f32>, base: usize, log_scale_offset: f32) -> Vec3A {
+pub fn read_scale(transforms: &LinearView<'_, f32>, base: usize, log_scale_offset: f32) -> Vec3A {
     Vec3A::new(
-        f32::exp(transforms[base + 7] + log_scale_offset),
-        f32::exp(transforms[base + 8] + log_scale_offset),
-        f32::exp(transforms[base + 9] + log_scale_offset),
+        f32::exp(transforms.read(base + 7) + log_scale_offset),
+        f32::exp(transforms.read(base + 8) + log_scale_offset),
+        f32::exp(transforms.read(base + 9) + log_scale_offset),
     )
 }
 
@@ -342,7 +351,7 @@ pub struct ScaleFloor {
 pub fn apply_scale_floor(
     scale: Vec3A,
     opac_sig: f32,
-    min_scale: &Tensor<f32>,
+    min_scale: &LinearView<'_, f32>,
     gid: u32,
     #[comptime] has_min_scale: bool,
 ) -> ScaleFloor {
@@ -352,7 +361,7 @@ pub fn apply_scale_floor(
     let mut ratio_sq = Vec3A::new(1.0f32, 1.0f32, 1.0f32);
     let mut opac_open = true;
     if has_min_scale {
-        let f = min_scale[gid as usize];
+        let f = min_scale.read(gid as usize);
         let f2 = f * f;
         floored = Vec3A::new(
             f32::sqrt(scale.x() * scale.x() + f2),
@@ -378,11 +387,11 @@ pub fn apply_scale_floor(
 }
 
 #[cube]
-pub fn read_quat_unorm(transforms: &Tensor<f32>, base: usize) -> Quat {
+pub fn read_quat_unorm(transforms: &LinearView<'_, f32>, base: usize) -> Quat {
     Quat::new(
-        transforms[base + 3],
-        transforms[base + 4],
-        transforms[base + 5],
-        transforms[base + 6],
+        transforms.read(base + 3),
+        transforms.read(base + 4),
+        transforms.read(base + 5),
+        transforms.read(base + 6),
     )
 }
