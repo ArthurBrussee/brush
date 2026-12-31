@@ -111,22 +111,12 @@ fn project_points(
     result[i * 2 + 1] = v;
 }
 
-/// Lenses whose distortion peaks inside the image, which get the wrong focal.
-const KNOWN_BROKEN: [&str; 3] = [
-    "full_opencv_fold_in_image",
-    "radial_fold_in_image",
-    "simple_radial_fold_in_image",
-];
-
 #[tokio::test]
 async fn projection_matches_colmap() {
     let device = CubeDevice::Wgpu(test_device().await);
     let client = device.client();
     let mut failures = vec![];
     for case in load_cases().await {
-        if KNOWN_BROKEN.contains(&case.name.as_str()) {
-            continue;
-        }
         let points = &case.lens.points;
         let xyz: Vec<f32> = points.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
         let out = create_tensor([points.len() * 2], &device, DType::F32);
