@@ -193,6 +193,7 @@ mod kernels {
     }
 
     /// Map a tile-local position offset by `halo` to global image coords.
+    /// Out-of-bounds positions map to `(0, 0)`, so they stay safe to read.
     #[cube]
     fn coords(
         tile_y0: u32,
@@ -205,11 +206,13 @@ mod kernels {
     ) -> (u32, u32, bool) {
         let total_y = tile_y0 + local_y;
         let total_x = tile_x0 + local_x;
-        let oob_under = total_y < halo || total_x < halo;
+        // Positions before the image wrap around to huge values, so this
+        // catches both sides.
+        let gy = total_y - halo;
+        let gx = total_x - halo;
+        let oob = gy >= h || gx >= w;
         let zero = u32::cast_from(0u32);
-        let gy = select(oob_under, zero, total_y - halo);
-        let gx = select(oob_under, zero, total_x - halo);
-        (gy, gx, oob_under || gy >= h || gx >= w)
+        (select(oob, zero, gy), select(oob, zero, gx), oob)
     }
 
     #[cube]
@@ -228,7 +231,7 @@ mod kernels {
     ///   zero bg make the math a no-op so callers gate it off to skip the work.
     /// - `mask`: multiply the loss-map output by `gt.a` per pixel.
     #[allow(clippy::assign_op_pattern, clippy::fn_params_excessive_bools)]
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     pub fn image_loss_forward_kernel<F: Float>(
         pred: &LinearView<'_, F>,
         gt_packed: &LinearView<'_, u32>,
@@ -447,7 +450,7 @@ mod kernels {
     /// layout's ~28 KiB would trip Apple's 32 KiB threadgroup limit under
     /// that doubled accounting.
     #[allow(clippy::assign_op_pattern, clippy::fn_params_excessive_bools)]
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     pub fn image_loss_backward_kernel<F: Float>(
         pred: &LinearView<'_, F>,
         gt_packed: &LinearView<'_, u32>,
@@ -773,7 +776,7 @@ mod kernels {
     /// Decode `gt_packed` to `[H, W, 3]` f32 RGB. Comptime `composite` gates
     /// the `gt + (1 - gt.a) * bg` math; callers pass false when the source
     /// has no real alpha or when `bg == 0`. Used by the LPIPS path.
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     pub fn unpack_gt_rgb_kernel<F: Float>(
         gt_packed: &LinearView<'_, u32>,
         out: &mut LinearViewMut<'_, F>,
@@ -966,28 +969,32 @@ fn launch_image_forward(
             create_tensor([1], &device, DType::F32),
         )
     };
-    kernels::image_loss_forward_kernel::launch::<f32>(
-        &client,
-        cube_count_3d(planes, h, w),
-        CubeDim::new_2d(kernels::BLOCK_X, kernels::BLOCK_Y),
-        pred.into_linear_view(),
-        gt_packed.into_linear_view(),
-        map.clone().into_linear_view(),
-        partials.clone().into_tensor_arg(),
-        h,
-        w,
-        cn,
-        cfg.l1_weight,
-        cfg.ssim_weight,
-        rgb_weight,
-        alpha_weight,
-        bg.x,
-        bg.y,
-        bg.z,
-        composite,
-        cfg.mask,
-        reduce,
-    );
+    // SAFETY: `image_dims` checked the inputs, `coords` keeps the halo inside
+    // the image, and the output the mode selects is sized for it.
+    unsafe {
+        kernels::image_loss_forward_kernel::launch_unchecked::<f32>(
+            &client,
+            cube_count_3d(planes, h, w),
+            CubeDim::new_2d(kernels::BLOCK_X, kernels::BLOCK_Y),
+            pred.into_linear_view(),
+            gt_packed.into_linear_view(),
+            map.clone().into_linear_view(),
+            partials.clone().into_tensor_arg(),
+            h,
+            w,
+            cn,
+            cfg.l1_weight,
+            cfg.ssim_weight,
+            rgb_weight,
+            alpha_weight,
+            bg.x,
+            bg.y,
+            bg.z,
+            composite,
+            cfg.mask,
+            reduce,
+        );
+    }
     if reduce { partials } else { map }
 }
 
@@ -1022,28 +1029,31 @@ fn launch_image_backward(
     );
     let client = pred.client.clone();
 
-    kernels::image_loss_backward_kernel::launch::<f32>(
-        &client,
-        cube_count_3d_bwd(cn, h, w),
-        CubeDim::new_2d(kernels::BLOCK_X_BWD, kernels::BLOCK_Y_BWD),
-        pred.into_linear_view(),
-        gt_packed.into_linear_view(),
-        dl_dpartials.into_linear_view(),
-        dl_dpred.clone().into_tensor_arg(),
-        h,
-        w,
-        cn,
-        cfg.l1_weight,
-        cfg.ssim_weight,
-        rgb_weight,
-        alpha_weight,
-        bg.x,
-        bg.y,
-        bg.z,
-        composite,
-        cfg.mask,
-        alpha_match,
-    );
+    // SAFETY: as for the forward, and `dl_dpartials` was checked above.
+    unsafe {
+        kernels::image_loss_backward_kernel::launch_unchecked::<f32>(
+            &client,
+            cube_count_3d_bwd(cn, h, w),
+            CubeDim::new_2d(kernels::BLOCK_X_BWD, kernels::BLOCK_Y_BWD),
+            pred.into_linear_view(),
+            gt_packed.into_linear_view(),
+            dl_dpartials.into_linear_view(),
+            dl_dpred.clone().into_tensor_arg(),
+            h,
+            w,
+            cn,
+            cfg.l1_weight,
+            cfg.ssim_weight,
+            rgb_weight,
+            alpha_weight,
+            bg.x,
+            bg.y,
+            bg.z,
+            composite,
+            cfg.mask,
+            alpha_match,
+        );
+    }
     dl_dpred
 }
 
@@ -1067,19 +1077,22 @@ fn launch_unpack_gt_rgb(gt_packed: CubeTensor, composite_bg: Option<Vec3>) -> Cu
         h.div_ceil(kernels::BLOCK_Y),
         1,
     );
-    kernels::unpack_gt_rgb_kernel::launch::<f32>(
-        &client,
-        cube_count,
-        CubeDim::new_2d(kernels::BLOCK_X, kernels::BLOCK_Y),
-        gt_packed.into_linear_view(),
-        out.clone().into_linear_view(),
-        h,
-        w,
-        bg.x,
-        bg.y,
-        bg.z,
-        composite,
-    );
+    // SAFETY: pixels outside `h x w` are skipped.
+    unsafe {
+        kernels::unpack_gt_rgb_kernel::launch_unchecked::<f32>(
+            &client,
+            cube_count,
+            CubeDim::new_2d(kernels::BLOCK_X, kernels::BLOCK_Y),
+            gt_packed.into_linear_view(),
+            out.clone().into_linear_view(),
+            h,
+            w,
+            bg.x,
+            bg.y,
+            bg.z,
+            composite,
+        );
+    }
     out
 }
 

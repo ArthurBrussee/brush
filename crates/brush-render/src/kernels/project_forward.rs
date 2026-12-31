@@ -18,7 +18,7 @@ use burn::cubecl::std::tensor::layout::linear::LinearView;
 
 pub const WG_SIZE: u32 = 256;
 
-#[cube(launch)]
+#[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub fn project_forward_kernel(
     transforms: &LinearView<'_, f32>,

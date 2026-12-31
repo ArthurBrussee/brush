@@ -119,7 +119,7 @@ pub fn block_scan(lds: &mut Shared<[u32]>, base: u32, #[comptime] inclusive: boo
 
 /// Inclusive scan within each block of [`BLOCK_SIZE`] elements. Each cube
 /// writes its block's total to `block_sums[CUBE_POS]` for the next level.
-#[cube(launch)]
+#[cube(launch_unchecked)]
 pub fn scan_blocks_kernel(
     input: &Tensor<u32>,
     output: &mut Tensor<u32>,
@@ -128,6 +128,10 @@ pub fn scan_blocks_kernel(
     let n = input.len() as u32;
     let block = CUBE_POS as u32;
     let base = block * BLOCK_SIZE;
+    // Large dispatches are rounded up, leaving cubes past the last block.
+    if base >= n {
+        terminate!();
+    }
 
     let mut lds = Shared::new_slice(BLOCK_SIZE_USIZE);
     for i in 0u32..ELEMENTS_PER_THREAD {
@@ -158,7 +162,7 @@ pub fn scan_blocks_kernel(
 
 /// Add each block's exclusive offset, taken from the inclusive scan of the
 /// block sums, to every element of `output`.
-#[cube(launch)]
+#[cube(launch_unchecked)]
 pub fn add_block_offsets_kernel(scanned_sums: &Tensor<u32>, output: &mut Tensor<u32>) {
     let idx = ABSOLUTE_POS as u32;
     if idx >= output.len() as u32 {

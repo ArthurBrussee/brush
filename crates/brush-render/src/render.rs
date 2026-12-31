@@ -17,6 +17,7 @@ use burn::backend::TensorMetadata;
 use burn::backend::ops::TransactionPrimitive;
 use burn::backend::ops::{FloatTensorOps, IntTensorOps, TransactionOps};
 use burn::backend::tensor::FloatTensor;
+use burn::cubecl::CubeCount;
 use burn::cubecl::CubeDim;
 use burn::cubecl::calculate_cube_count_elemwise;
 use burn::tensor::{DType, FloatDType, IntDType};
@@ -57,10 +58,13 @@ impl SplatOps for CubeBackend {
         let bwd_info = pass.bwd_info();
         let smooth_cutoff = pass.smooth_cutoff();
 
-        DimCheck::new()
+        let dims = DimCheck::new()
             .check_dims("transforms", &transforms, &["D".into(), 10.into()])
             .check_dims("sh_coeffs", &sh_coeffs, &["D".into(), "C".into(), 3.into()])
             .check_dims("raw_opacities", &raw_opacities, &["D".into()]);
+        if has_min_scale {
+            dims.check_dims("min_scale", &min_scale, &["D".into()]);
+        }
 
         let total_splats = transforms.shape()[0] as u32;
         let sh_degree = sh_degree_from_coeffs(sh_coeffs.shape()[1] as u32);
@@ -126,27 +130,31 @@ impl SplatOps for CubeBackend {
             let uniforms = project_uniforms.to_launch_object();
             let cube_dim = CubeDim::new_1d(kernels::project_forward::WG_SIZE);
 
-            kernels::project_forward::project_forward_kernel::launch(
-                &client,
-                calculate_cube_count_elemwise(&client, total_splats, cube_dim),
-                cube_dim,
-                transforms.clone().into_linear_view(),
-                raw_opacities.clone().into_linear_view(),
-                min_scale.clone().into_linear_view(),
-                global_from_presort_gid.clone().into_tensor_arg(),
-                compact_from_global.clone().into_tensor_arg(),
-                opacities.clone().into_tensor_arg(),
-                depths.clone().into_tensor_arg(),
-                num_visible_buf.clone().into_tensor_arg(),
-                intersect_counts.clone().into_tensor_arg(),
-                num_intersections_buf.clone().into_tensor_arg(),
-                max_radius.clone().into_tensor_arg(),
-                uniforms,
-                mip_splat,
-                has_min_scale,
-                bwd_info,
-                camera.camera_model,
-            );
+            // SAFETY: splats index up to `total_splats`, the length `DimCheck` checked
+            // and the outputs are created with; `write_id` counts the same splats.
+            unsafe {
+                kernels::project_forward::project_forward_kernel::launch_unchecked(
+                    &client,
+                    calculate_cube_count_elemwise(&client, total_splats, cube_dim),
+                    cube_dim,
+                    transforms.clone().into_linear_view(),
+                    raw_opacities.clone().into_linear_view(),
+                    min_scale.clone().into_linear_view(),
+                    global_from_presort_gid.clone().into_tensor_arg(),
+                    compact_from_global.clone().into_tensor_arg(),
+                    opacities.clone().into_tensor_arg(),
+                    depths.clone().into_tensor_arg(),
+                    num_visible_buf.clone().into_tensor_arg(),
+                    intersect_counts.clone().into_tensor_arg(),
+                    num_intersections_buf.clone().into_tensor_arg(),
+                    max_radius.clone().into_tensor_arg(),
+                    uniforms,
+                    mip_splat,
+                    has_min_scale,
+                    bwd_info,
+                    camera.camera_model,
+                );
+            }
             (
                 global_from_presort_gid,
                 compact_from_global,
@@ -213,24 +221,28 @@ impl SplatOps for CubeBackend {
         tracing::trace_span!("ProjectVisible").in_scope(|| {
             let uniforms = project_uniforms.to_launch_object();
             let cube_dim = CubeDim::new_1d(kernels::project_visible::WG_SIZE);
-            kernels::project_visible::project_visible_kernel::launch(
-                &client,
-                calculate_cube_count_elemwise(&client, num_visible as usize, cube_dim),
-                cube_dim,
-                transforms.into_linear_view(),
-                sh_coeffs.into_linear_view(),
-                raw_opacities.into_linear_view(),
-                min_scale.into_linear_view(),
-                global_from_compact_gid.clone().into_tensor_arg(),
-                compact_from_global.clone().into_tensor_arg(),
-                projected_splats.clone().into_tensor_arg(),
-                uniforms,
-                mip_splat,
-                has_min_scale,
-                bwd_info,
-                sh_degree,
-                camera.camera_model,
-            );
+            // SAFETY: `global_from_compact_gid` holds `num_visible` valid splat ids, and
+            // the outputs have one row per id.
+            unsafe {
+                kernels::project_visible::project_visible_kernel::launch_unchecked(
+                    &client,
+                    calculate_cube_count_elemwise(&client, num_visible as usize, cube_dim),
+                    cube_dim,
+                    transforms.into_linear_view(),
+                    sh_coeffs.into_linear_view(),
+                    raw_opacities.into_linear_view(),
+                    min_scale.into_linear_view(),
+                    global_from_compact_gid.clone().into_tensor_arg(),
+                    compact_from_global.clone().into_tensor_arg(),
+                    projected_splats.clone().into_tensor_arg(),
+                    uniforms,
+                    mip_splat,
+                    has_min_scale,
+                    bwd_info,
+                    sh_degree,
+                    camera.camera_model,
+                );
+            }
         });
         let num_tiles = tile_bounds.x * tile_bounds.y;
         let buffer_size = (num_intersections as usize).max(1);
@@ -238,18 +250,22 @@ impl SplatOps for CubeBackend {
         let compact_gid_from_isect = create_tensor([buffer_size], &device, DType::U32);
         tracing::trace_span!("MapGaussiansToIntersect").in_scope(|| {
             let cube_dim = CubeDim::new_1d(kernels::map_gaussians::WG_SIZE);
-            kernels::map_gaussians::map_gaussians_to_intersect_kernel::launch(
-                &client,
-                calculate_cube_count_elemwise(&client, num_visible as usize, cube_dim),
-                cube_dim,
-                projected_splats.clone().into_tensor_arg(),
-                cum_tiles_hit.clone().into_tensor_arg(),
-                tile_id_from_isect.clone().into_tensor_arg(),
-                compact_gid_from_isect.clone().into_tensor_arg(),
-                project_uniforms.tile_bounds[0],
-                project_uniforms.tile_bounds[1],
-                num_visible,
-            );
+            // SAFETY: each splat stays inside its slots from the prefix sum, which add
+            // up to `num_intersections`.
+            unsafe {
+                kernels::map_gaussians::map_gaussians_to_intersect_kernel::launch_unchecked(
+                    &client,
+                    calculate_cube_count_elemwise(&client, num_visible as usize, cube_dim),
+                    cube_dim,
+                    projected_splats.clone().into_tensor_arg(),
+                    cum_tiles_hit.clone().into_tensor_arg(),
+                    tile_id_from_isect.clone().into_tensor_arg(),
+                    compact_gid_from_isect.clone().into_tensor_arg(),
+                    project_uniforms.tile_bounds[0],
+                    project_uniforms.tile_bounds[1],
+                    num_visible,
+                );
+            }
         });
         let bits = u32::BITS - num_tiles.leading_zeros();
         let (tile_id_from_isect, compact_gid_from_isect) = tracing::trace_span!("Tile sort")
@@ -261,19 +277,22 @@ impl SplatOps for CubeBackend {
             IntDType::U32,
         );
         tracing::trace_span!("GetTileOffsets").in_scope(|| {
-            get_tile_offsets::launch(
-                &client,
-                calculate_cube_count_elemwise(
+            // SAFETY: reads are gated on `num_intersections`, writes on `num_tiles`.
+            unsafe {
+                get_tile_offsets::launch_unchecked(
                     &client,
-                    num_intersections as usize,
-                    CubeDim::new_1d(cube_dim.x * CHECKS_PER_ITER),
-                ),
-                cube_dim,
-                num_intersections,
-                num_tiles,
-                tile_id_from_isect.into_tensor_arg(),
-                tile_offsets.clone().into_linear_view(),
-            );
+                    calculate_cube_count_elemwise(
+                        &client,
+                        num_intersections as usize,
+                        CubeDim::new_1d(cube_dim.x * CHECKS_PER_ITER),
+                    ),
+                    cube_dim,
+                    num_intersections,
+                    num_tiles,
+                    tile_id_from_isect.into_tensor_arg(),
+                    tile_offsets.clone().into_linear_view(),
+                );
+            }
         });
         let out_dim = if bwd_info { 4 } else { 1 };
         let out_img = create_tensor(
@@ -306,28 +325,28 @@ impl SplatOps for CubeBackend {
             );
             // One cube per tile, one thread per pixel in it.
             let cube_dim = CubeDim::new_1d(shaders::helpers::TILE_SIZE);
-            kernels::rasterize::rasterize_kernel::launch(
-                &client,
-                calculate_cube_count_elemwise(
+            // SAFETY: exactly one cube per tile, `tile_offsets` ranges lie inside the
+            // intersections, and pixel writes are gated on the image size.
+            unsafe {
+                kernels::rasterize::rasterize_kernel::launch_unchecked(
                     &client,
-                    (num_tiles * shaders::helpers::TILE_SIZE) as usize,
+                    CubeCount::Static(tile_bounds.x, tile_bounds.y, 1),
                     cube_dim,
-                ),
-                cube_dim,
-                compact_gid_from_isect.clone().into_tensor_arg(),
-                tile_offsets.clone().into_linear_view(),
-                projected_splats.clone().into_tensor_arg(),
-                out_packed_arg.into_tensor_arg(),
-                out_f32_arg.into_tensor_arg(),
-                global_from_compact_gid.clone().into_tensor_arg(),
-                visible.clone().into_tensor_arg(),
-                uniforms,
-                // Precomputed divisor for the tiles-per-row split in the
-                // per-pixel index math.
-                project_uniforms.tile_bounds[0],
-                bwd_info,
-                smooth_cutoff,
-            );
+                    compact_gid_from_isect.clone().into_tensor_arg(),
+                    tile_offsets.clone().into_linear_view(),
+                    projected_splats.clone().into_tensor_arg(),
+                    out_packed_arg.into_tensor_arg(),
+                    out_f32_arg.into_tensor_arg(),
+                    global_from_compact_gid.clone().into_tensor_arg(),
+                    visible.clone().into_tensor_arg(),
+                    uniforms,
+                    // Precomputed divisor for the tiles-per-row split in the
+                    // per-pixel index math.
+                    project_uniforms.tile_bounds[0],
+                    bwd_info,
+                    smooth_cutoff,
+                );
+            }
         });
         RenderOutput {
             out_img,
