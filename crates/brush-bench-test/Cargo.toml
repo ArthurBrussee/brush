@@ -11,7 +11,6 @@ license.workspace = true
 brush-render = { path = "../brush-render", features = ["debug-validation"] }
 brush-train.path = "../brush-train"
 brush-dataset.path = "../brush-dataset"
-brush-vfs.path = "../brush-vfs"
 
 anyhow.workspace = true
 glam.workspace = true
@@ -46,9 +45,6 @@ console_error_panic_hook = "0.1"
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 brush-rerun = { path = "../brush-rerun" }
 rerun = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
-tempfile = "3.23.0"
 env_logger = "0.11"
 
 [[bench]]

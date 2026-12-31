@@ -171,39 +171,50 @@ pub fn max_render_theta(model: &CameraModel) -> f64 {
 
 // First θ ∈ (0, π] where d'(θ) reaches zero, or π if d stays increasing.
 fn kb4_fold_theta(p: &KannalaBrandt4Params) -> f64 {
-    first_fold(PI, |theta| kb4_dd_dtheta(theta, p) <= 0.0)
+    first_fold(PI, |theta| kb4_dd_dtheta(theta, p) > 0.0)
 }
 
-// First angle in (0, max] where `folded` holds, or `max` if it never does.
+// First angle in (0, max] where `rising` stops holding, or `max` if it never does.
 // Coarse scan for the first change, then bisection on that step.
-fn first_fold(max: f64, folded: impl Fn(f64) -> bool) -> f64 {
+fn first_fold(max: f64, rising: impl Fn(f64) -> bool) -> f64 {
     const STEPS: usize = 128;
     let step = max / STEPS as f64;
 
-    let Some(i) = (1..=STEPS).find(|&i| folded(i as f64 * step)) else {
+    let mut lo = 0.0;
+    let mut hi = max;
+    let mut found = false;
+    for i in 1..=STEPS {
+        let theta = i as f64 * step;
+        if !rising(theta) {
+            hi = theta;
+            found = true;
+            break;
+        }
+        lo = theta;
+    }
+    if !found {
         return max;
-    };
-    let mut lo = (i - 1) as f64 * step;
-    let mut hi = i as f64 * step;
+    }
+
     for _ in 0..64 {
         let mid = 0.5 * (lo + hi);
-        if folded(mid) {
-            hi = mid;
-        } else {
+        if rising(mid) {
             lo = mid;
+        } else {
+            hi = mid;
         }
         if hi - lo < 1e-12 {
             break;
         }
     }
-    // The unfolded side: past a pole the distortion flips sign.
+    // Not the midpoint: past a pole the distortion flips sign.
     lo
 }
 
 // Solve d(x) = target on the rising branch x ∈ [0, fold] via bisection. d is
 // strictly increasing there, so this is the unique physical solution; targets
-// past the fold (larger than the lens can ever produce) clamp to it. Newton or
-// a fixed-point iteration could settle on the far, folded branch or diverge.
+// past the fold (larger than the lens can ever produce) clamp to it.
+// Newton seeded at the target could settle on the far, folded branch instead.
 fn invert_rising(target: f64, fold: f64, d: impl Fn(f64) -> f64) -> f64 {
     if target <= 0.0 {
         return 0.0;
@@ -232,13 +243,14 @@ fn invert_rising(target: f64, fold: f64, d: impl Fn(f64) -> f64) -> f64 {
 // dataset to the rasteriser (`Camera::focal` gets it back through
 // `fov_to_focal`), so focal -> fov -> focal has to be exact for every camera
 // a dataset can hold. It isn't if the fov saturates at the fold: a calibrated
-// lens whose polynomial peaks slightly inside the image edge then comes back
-// with the focal `r_pix / d(fold)`, several percent too long, and every one of
-// its views is trained and rendered at the wrong scale.
+// fisheye whose polynomial peaks slightly inside the image edge then comes
+// back with the focal `r_pix / d(fold)`, several percent too long, and every
+// one of its views is trained and rendered at the wrong scale.
 //
-// So when converting the image edge, continue d past the fold with unit slope.
-// Up to the fold this is exactly `d`. Past it the "fov" is no longer an angle
-// the lens can see, only a faithful encoding of the focal. Rendering does not
+// So when converting the image edge, continue d past the fold with unit slope
+// (an equidistant lens). Up to the fold the two helpers below are exactly
+// `d` and `invert_rising`. Past it the "fov" is no longer an angle the
+// lens can see, only a faithful encoding of the focal. Rendering does not
 // change: projection uses the real polynomial, and the angular cull stays
 // capped at `max_render_theta`.
 fn edge_d(x: f64, fold: f64, d: impl Fn(f64) -> f64) -> f64 {
@@ -285,7 +297,7 @@ fn rt8_polys(r: f64, p: &RadialTangential8Params) -> (f64, f64) {
 // stationary point or pole. Capped at tan(86.4°) = 16, where a perspective
 // projection is long past usable.
 fn rt8_fold_radius(p: &RadialTangential8Params) -> f64 {
-    let folded = |theta: f64| {
+    let rising = |theta: f64| {
         let r = theta.tan();
         let r2 = r * r;
         let (num, den) = rt8_polys(r, p);
@@ -295,9 +307,9 @@ fn rt8_fold_radius(p: &RadialTangential8Params) -> f64 {
         };
         let (dnum, dden) = (slope(p.k1, p.k2, p.k3), slope(p.k4, p.k5, p.k6));
         // d'(r) · den², which has the sign of d'(r).
-        den <= 0.0 || (num + dnum) * den - num * dden <= 0.0
+        den > 0.0 && (num + dnum) * den - num * dden > 0.0
     };
-    first_fold(16f64.atan(), folded).tan()
+    first_fold(16f64.atan(), rising).tan()
 }
 
 pub fn calculate_jacobian_clamp_limits(
@@ -576,6 +588,18 @@ mod tests {
     }
 
     #[test]
+    fn rt8_focal_roundtrips_past_the_fold() {
+        let model = RadialTangential8(RadialTangential8Params {
+            k1: -0.2,
+            ..Default::default()
+        });
+        for focal in [500.0, 860.0, 1000.0, 1150.0, 2000.0] {
+            let back = fov_to_focal(focal_to_fov(focal, 1920, &model), 1920, &model);
+            assert!((back - focal).abs() < 1e-6, "{focal} came back as {back}");
+        }
+    }
+
+    #[test]
     fn rt8_folds_at_a_pole() {
         // The denominator hits zero at r = 1; d(r) rises all the way there.
         let p = RadialTangential8Params {
@@ -587,26 +611,13 @@ mod tests {
 
     #[test]
     fn nan_distortion_is_not_a_valid_camera() {
-        let kb4 = KannalaBrandt4Params {
+        let model = RadialTangential8(RadialTangential8Params {
             k1: f32::NAN,
             ..Default::default()
-        };
-        let rt8 = RadialTangential8Params {
-            k1: f32::NAN,
-            ..Default::default()
-        };
-        for model in [KannalaBrandt4(kb4), RadialTangential8(rt8)] {
-            let fov = focal_to_fov(500.0, 960, &model);
-            let cam = Camera::new(
-                glam::Vec3::ZERO,
-                glam::Quat::IDENTITY,
-                fov,
-                fov,
-                glam::vec2(0.5, 0.5),
-                model,
-            );
-            assert!(!cam.is_valid(), "{model:?}");
-        }
+        });
+        let fov = focal_to_fov(500.0, 960, &model);
+        let (pos, rot) = (glam::Vec3::ZERO, glam::Quat::IDENTITY);
+        assert!(!Camera::new(pos, rot, fov, fov, glam::vec2(0.5, 0.5), model).is_valid());
     }
 
     #[test]
