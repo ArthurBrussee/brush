@@ -106,9 +106,7 @@ burn = { git = "https://github.com/tracel-ai/burn", branch = "main", default-fea
     'fusion',
 ] }
 burn-cubecl = { git = "https://github.com/tracel-ai/burn", branch = "main" }
-burn-wgpu = { git = "https://github.com/tracel-ai/burn", branch = "main", features = [
-    "exclusive-memory-only",
-] }
+burn-wgpu = { git = "https://github.com/tracel-ai/burn", branch = "main" }
 burn-fusion = { git = "https://github.com/tracel-ai/burn", branch = "main" }
 # `pytorch` is only needed by lpips-convert (one-off weight conversion tool).
 # Enabled there directly so the main graph doesn't grow `zip 8` and its newer

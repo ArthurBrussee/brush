@@ -38,7 +38,7 @@ const SIZES: [usize; 4] = [1_000_000, 10_000_000, 30_000_000, 70_000_000];
 const TILE_ID_RANGE: u32 = 1024;
 
 fn device() -> CubeDevice {
-    CubeDevice::Wgpu(block_on(brush_cube::test_helpers::test_device()))
+    block_on(brush_cube::test_helpers::test_device())
 }
 
 #[derive(Copy, Clone)]

@@ -1,11 +1,12 @@
-use burn_wgpu::WgpuDevice;
+use crate::CubeDevice;
 
 /// Initialize and return the default GPU device for tests.
 ///
 /// On native, the device initializes lazily, so this just returns it.
-pub async fn test_device() -> WgpuDevice {
+pub async fn test_device() -> CubeDevice {
     #[cfg(target_family = "wasm")]
     {
+        use burn_wgpu::WgpuDevice;
         use std::sync::Once;
         static INIT: Once = Once::new();
         let mut should_init = false;
@@ -44,5 +45,5 @@ pub async fn test_device() -> WgpuDevice {
             );
         }
     }
-    WgpuDevice::default()
+    crate::default_cube_device()
 }

@@ -17,6 +17,12 @@ log.workspace = true
 console_error_panic_hook = "0.1"
 wasm-logger = "0.2"
 
+# Makes exclusive pages the default pool for every runtime. Only for native
+# Metal: wgpu asks for them explicitly (`burn_options` in brush-process), and
+# with them CUDA's pool grows until the card is full.
+[target.'cfg(target_os = "macos")'.dependencies]
+burn-wgpu = { workspace = true, features = ["exclusive-memory-only"] }
+
 [lints]
 workspace = true
 
@@ -33,3 +39,9 @@ workspace = true
 #
 # Use it on real hardware: `cargo test --features brush-cube/metal`.
 metal = ["burn-wgpu/wgpu-msl"]
+
+# Compile in cubecl's CUDA runtime and prefer it over wgpu. Experimental:
+# works, but slower than wgpu. Needs an NVIDIA driver and the CUDA toolkit.
+#
+# CI only compiles this. Run it with `cargo test --features brush-cube/cuda`.
+cuda = ["burn/cuda"]

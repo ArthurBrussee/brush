@@ -10,6 +10,9 @@ license.workspace = true
 name = "brush-cli"
 path = "src/main.rs"
 
+[features]
+cuda = ["brush-process/cuda"]
+
 [dependencies]
 brush-async.path = "../../crates/brush-async"
 brush-process.path = "../../crates/brush-process"

@@ -73,6 +73,9 @@ skip = [
     # rerun's re_protos pulls ordered-float 2 through prost-reflect.
     { name = 'ordered-float' },
 
+    # cudarc (opt-in `cuda` feature) is on libloading 0.9, ash still on 0.8.
+    { name = 'libloading' },
+
     # env_logger is on jiff 1, rerun still on 0.2.
     { name = 'jiff' },
     { name = 'jiff-core' },

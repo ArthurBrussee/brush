@@ -3,7 +3,7 @@
 
 use crate::kernels::helpers::{PROJECTED_LANES_USIZE, TILE_WIDTH};
 use crate::kernels::map_gaussians::{WG_SIZE, map_gaussians_to_intersect_kernel};
-use brush_cube::{CubeDevice, MainBackendBase, create_tensor, create_tensor_from_slice};
+use brush_cube::{MainBackendBase, create_tensor, create_tensor_from_slice};
 use burn::backend::ops::IntTensorOps;
 use burn::cubecl::{CubeDim, calculate_cube_count_elemwise};
 use burn::tensor::DType;
@@ -44,7 +44,7 @@ fn min_sigma_in_tile(s: &Splat, tx: u32, ty: u32) -> f64 {
 
 /// Run the real kernel and return each splat's emitted tile ids, sorted.
 async fn emitted_tiles(splats: &[Splat]) -> Vec<Vec<u32>> {
-    let device = CubeDevice::Wgpu(brush_cube::test_helpers::test_device().await);
+    let device = brush_cube::test_helpers::test_device().await;
     let client = device.client();
 
     let mut projected = vec![0.0f32; splats.len() * PROJECTED_LANES_USIZE];

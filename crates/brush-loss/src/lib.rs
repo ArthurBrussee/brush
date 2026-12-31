@@ -19,7 +19,7 @@
 //! Backward recomputes SSIM partials inline so no per-pixel state survives
 //! across the autograd tape.
 
-use brush_cube::create_tensor;
+use brush_cube::{create_tensor, create_zeros};
 use burn::backend::autodiff::checkpoint::strategy::CheckpointStrategy;
 use burn::backend::{Autodiff, AutodiffBackend};
 use burn::{
@@ -959,12 +959,7 @@ fn launch_image_forward(
         )
     } else {
         (
-            burn_cubecl::ops::numeric::zeros_client(
-                client.clone(),
-                device.clone(),
-                Shape::new([h as usize, w as usize, cn as usize]),
-                DType::F32,
-            ),
+            create_zeros([h as usize, w as usize, cn as usize], &device, DType::F32),
             create_tensor([1], &device, DType::F32),
         )
     };
@@ -1063,12 +1058,7 @@ fn launch_unpack_gt_rgb(gt_packed: CubeTensor, composite_bg: Option<Vec3>) -> Cu
     let bg = composite_bg.unwrap_or(Vec3::ZERO);
 
     let client = gt_packed.client.clone();
-    let out = burn_cubecl::ops::numeric::zeros_client(
-        client.clone(),
-        gt_packed.device.clone(),
-        Shape::new([h as usize, w as usize, 3]),
-        DType::F32,
-    );
+    let out = create_zeros([h as usize, w as usize, 3], &gt_packed.device, DType::F32);
     let cube_count = CubeCount::Static(
         w.div_ceil(kernels::BLOCK_X),
         h.div_ceil(kernels::BLOCK_Y),
